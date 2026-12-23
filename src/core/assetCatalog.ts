@@ -2,6 +2,7 @@ import {
   MAX_MONITOR_SLOTS,
   type AssetCategory,
   type AvailableAssetItem,
+  type AvailableAssetsResponse,
 } from '../types.ts';
 
 export interface CatalogSeedAsset {
@@ -433,3 +434,120 @@ export function buildSimulatedAssetCatalog(
 
   return sortCatalogAssets(items);
 }
+
+/**
+ * Normalizes `GET /api/assets` responses from both Flask `server.py` (`{ assets: ["EURUSD-OTC", ...] }`)
+ * and full catalog endpoints (`{ ok: true, assets: AvailableAssetItem[] }`) into `AvailableAssetsResponse`.
+ */
+export function normalizeBackendAssetsPayload(raw: unknown): AvailableAssetsResponse {
+  const rawObj =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : null;
+  const rawList = Array.isArray(raw)
+    ? raw
+    : Array.isArray(rawObj?.assets)
+      ? rawObj.assets
+      : [];
+
+  const seen = new Set<string>();
+  const normalized: AvailableAssetItem[] = [];
+
+  for (const entry of rawList) {
+    if (typeof entry === 'string') {
+      const cleanSymbol = entry.trim().toUpperCase();
+      if (!cleanSymbol || seen.has(cleanSymbol)) continue;
+      seen.add(cleanSymbol);
+
+      const seed = ASSET_METADATA_BY_SYMBOL.get(cleanSymbol);
+      const category = seed?.category ?? classifyAssetCategory(cleanSymbol);
+      const volatility =
+        seed?.baseVolatility ??
+        (category === 'otc' ? 84 : category === 'crypto' ? 90 : category === 'stocks' ? 83 : 80);
+      const payout = seed?.basePayout ?? (category === 'otc' ? 87 : 85);
+      const popularity = seed?.basePopularity ?? 82;
+      const { rating, score } = computeAssetCompositeScore({ volatility, payout, popularity });
+
+      normalized.push({
+        symbol: cleanSymbol,
+        name: seed?.name ?? cleanSymbol,
+        category,
+        is_open: true,
+        markets: seed ? [...seed.markets] : ['binary', 'digital'],
+        active_id: seed?.activeId,
+        volatility,
+        payout,
+        popularity,
+        rating,
+        score,
+      });
+      continue;
+    }
+
+    if (entry && typeof entry === 'object') {
+      const obj = entry as Partial<AvailableAssetItem> & { asset?: string };
+      const rawSymbol = typeof obj.symbol === 'string' ? obj.symbol : obj.asset;
+      const cleanSymbol = typeof rawSymbol === 'string' ? rawSymbol.trim().toUpperCase() : '';
+      if (!cleanSymbol || seen.has(cleanSymbol)) continue;
+      seen.add(cleanSymbol);
+
+      const seed = ASSET_METADATA_BY_SYMBOL.get(cleanSymbol);
+      const markets = Array.isArray(obj.markets)
+        ? obj.markets.filter((m): m is string => typeof m === 'string')
+        : seed
+          ? [...seed.markets]
+          : ['binary', 'digital'];
+      const category = obj.category ?? seed?.category ?? classifyAssetCategory(cleanSymbol, markets);
+      const isOpen = typeof obj.is_open === 'boolean' ? obj.is_open : true;
+      const volatility =
+        typeof obj.volatility === 'number' && Number.isFinite(obj.volatility)
+          ? obj.volatility
+          : isOpen
+            ? seed?.baseVolatility ?? 82
+            : 0;
+      const payout =
+        typeof obj.payout === 'number' && Number.isFinite(obj.payout)
+          ? obj.payout
+          : seed?.basePayout ?? 86;
+      const popularity =
+        typeof obj.popularity === 'number' && Number.isFinite(obj.popularity)
+          ? obj.popularity
+          : seed?.basePopularity ?? 82;
+      const computed = computeAssetCompositeScore({ volatility, payout, popularity });
+
+      normalized.push({
+        symbol: cleanSymbol,
+        name: typeof obj.name === 'string' && obj.name.trim() ? obj.name : seed?.name ?? cleanSymbol,
+        category,
+        is_open: isOpen,
+        markets,
+        active_id: typeof obj.active_id === 'number' ? obj.active_id : seed?.activeId,
+        volatility,
+        payout,
+        popularity,
+        rating:
+          typeof obj.rating === 'number' && Number.isFinite(obj.rating)
+            ? obj.rating
+            : computed.rating,
+        score:
+          typeof obj.score === 'number' && Number.isFinite(obj.score)
+            ? obj.score
+            : computed.score,
+      });
+    }
+  }
+
+  const sorted = sortCatalogAssets(normalized);
+  const openCount = sorted.filter((a) => a.is_open).length;
+  const okFlag = typeof rawObj?.ok === 'boolean' ? rawObj.ok : sorted.length > 0 || Array.isArray(rawObj?.assets);
+
+  return {
+    ok: okFlag,
+    assets: sorted,
+    top10: selectTop10VolatileBestRated(sorted, MAX_MONITOR_SLOTS),
+    total_count: sorted.length,
+    open_count: openCount,
+    message: typeof rawObj?.message === 'string' ? rawObj.message : undefined,
+  };
+}
+

@@ -1,11 +1,13 @@
 import type {
   Candle,
+  MarketOpenStatus,
   MonitorSlotConfig,
   MonitorSlotStatus,
   QuadCodeScriptDefinition,
   ScriptPlotLine,
   ScriptShapeEvent,
   SignalDirection,
+  StatusResponse,
 } from '../types.ts';
 import {
   evaluateQuadCodeScript,
@@ -19,7 +21,8 @@ import {
   sliceShapesToWindow,
 } from './strategy.ts';
 
-export const EXTERNAL_MAX_CANDLES_IN_MEMORY = 500;
+/** Matches server.py INITIAL_CANDLES = 350 while keeping all STATUS_CANDLES = 310 + live rollover bars */
+export const EXTERNAL_MAX_CANDLES_IN_MEMORY = 350;
 export const CHART_VISIBLE_BARS = 100;
 
 export interface RawExternalCandle {
@@ -191,8 +194,163 @@ export function mergeExternalCandles(
 export function buildCandlesSignature(candles: ReadonlyArray<Candle>): string {
   if (candles.length === 0) return 'empty';
   const first = candles[0];
+  const prev = candles.length >= 2 ? candles[candles.length - 2] : null;
   const last = candles[candles.length - 1];
-  return `${candles.length}:${first.to}:${last.to}:${last.open}:${last.high}:${last.low}:${last.close}:${last.volume ?? ''}`;
+  const prevPart = prev ? `${prev.to}:${prev.close}` : 'noprev';
+  return `${candles.length}:${first.to}:${prevPart}:${last.to}:${last.open}:${last.high}:${last.low}:${last.close}:${last.volume ?? ''}`;
+}
+
+export interface ExtractedAssetStatusFrame {
+  asset: string;
+  timeframe: number;
+  rawCandles: ReadonlyArray<RawExternalCandle | Candle>;
+  rawLastCandle: RawExternalCandle | Candle | null | undefined;
+  assetError: string | null;
+  marketOpen: boolean;
+  marketStatus: MarketOpenStatus;
+}
+
+export function isClosedOrUnavailableErrorText(errorMsg: string | null | undefined): boolean {
+  if (!errorMsg) return false;
+  return /fechad|closed|suspens|opcode|inexist|nenhuma vela|indispon|not found|sem preg/i.test(
+    errorMsg,
+  );
+}
+
+/**
+ * Extracts strictly isolated per-asset candle buffers, latest candles, and isolated error states
+ * from Flask `server.py` `GET /api/status` (`candles_by_asset`, `last_candle_by_asset`, `asset_errors`, `assets`).
+ * Never leaks one asset's candles into another asset.
+ */
+export function extractMultiAssetStatusFrames(
+  status: Pick<
+    StatusResponse,
+    | 'asset'
+    | 'assets'
+    | 'timeframe'
+    | 'candles'
+    | 'last_candle'
+    | 'candles_by_asset'
+    | 'last_candle_by_asset'
+    | 'asset_errors'
+  >,
+): {
+  hasMultiAssetPayload: boolean;
+  focusedAsset: string;
+  timeframe: number;
+  frames: ExtractedAssetStatusFrame[];
+} {
+  const timeframe = Math.max(1, Math.floor(status.timeframe || 60));
+  const focusedAsset = (status.asset || '').trim().toUpperCase();
+
+  const hasCandlesMap =
+    Boolean(status.candles_by_asset) &&
+    typeof status.candles_by_asset === 'object' &&
+    !Array.isArray(status.candles_by_asset);
+  const hasLastCandleMap =
+    Boolean(status.last_candle_by_asset) &&
+    typeof status.last_candle_by_asset === 'object' &&
+    !Array.isArray(status.last_candle_by_asset);
+  const hasErrorsMap =
+    Boolean(status.asset_errors) &&
+    typeof status.asset_errors === 'object' &&
+    !Array.isArray(status.asset_errors);
+  const hasAssetsList = Array.isArray(status.assets);
+
+  const hasMultiAssetPayload =
+    hasCandlesMap || hasLastCandleMap || hasErrorsMap || hasAssetsList;
+
+  const candlesByAsset = new Map<string, ReadonlyArray<RawExternalCandle | Candle>>();
+  const lastCandleByAsset = new Map<string, RawExternalCandle | Candle | null>();
+  const assetErrors = new Map<string, string>();
+  const orderedSymbols: string[] = [];
+  const seenSymbols = new Set<string>();
+
+  const registerSymbol = (rawSym: string | null | undefined) => {
+    const clean = (rawSym || '').trim().toUpperCase();
+    if (!clean || seenSymbols.has(clean)) return;
+    seenSymbols.add(clean);
+    orderedSymbols.push(clean);
+  };
+
+  if (hasAssetsList && status.assets) {
+    for (const sym of status.assets) {
+      if (typeof sym === 'string') registerSymbol(sym);
+    }
+  }
+
+  if (hasCandlesMap && status.candles_by_asset) {
+    for (const [rawKey, list] of Object.entries(status.candles_by_asset)) {
+      const clean = rawKey.trim().toUpperCase();
+      if (!clean) continue;
+      registerSymbol(clean);
+      if (Array.isArray(list)) {
+        candlesByAsset.set(clean, list);
+      }
+    }
+  }
+
+  if (hasLastCandleMap && status.last_candle_by_asset) {
+    for (const [rawKey, item] of Object.entries(status.last_candle_by_asset)) {
+      const clean = rawKey.trim().toUpperCase();
+      if (!clean) continue;
+      registerSymbol(clean);
+      lastCandleByAsset.set(clean, item ?? null);
+    }
+  }
+
+  if (hasErrorsMap && status.asset_errors) {
+    for (const [rawKey, errVal] of Object.entries(status.asset_errors)) {
+      const clean = rawKey.trim().toUpperCase();
+      if (!clean) continue;
+      registerSymbol(clean);
+      if (typeof errVal === 'string' && errVal.trim().length > 0) {
+        assetErrors.set(clean, errVal.trim());
+      }
+    }
+  }
+
+  if (focusedAsset) {
+    registerSymbol(focusedAsset);
+  }
+
+  const frames: ExtractedAssetStatusFrame[] = orderedSymbols.map((sym) => {
+    const hasExplicitCandles = candlesByAsset.has(sym);
+    const rawCandles = hasExplicitCandles
+      ? candlesByAsset.get(sym) ?? []
+      : sym === focusedAsset && Array.isArray(status.candles)
+        ? status.candles
+        : [];
+
+    const hasExplicitLast = lastCandleByAsset.has(sym);
+    const rawLastCandle = hasExplicitLast
+      ? lastCandleByAsset.get(sym)
+      : sym === focusedAsset
+        ? status.last_candle ?? null
+        : null;
+
+    const assetError = assetErrors.get(sym) ?? null;
+    const hasNoCandles = rawCandles.length === 0 && !rawLastCandle;
+    const isClosed =
+      assetError !== null && (hasNoCandles || isClosedOrUnavailableErrorText(assetError));
+
+    return {
+      asset: sym,
+      timeframe,
+      rawCandles,
+      rawLastCandle,
+      assetError,
+      marketOpen: !isClosed,
+      marketStatus: isClosed ? 'CLOSED' : 'OPEN',
+    };
+  });
+
+  return {
+    hasMultiAssetPayload,
+    focusedAsset,
+    timeframe,
+    frames,
+  };
 }
 
 /**

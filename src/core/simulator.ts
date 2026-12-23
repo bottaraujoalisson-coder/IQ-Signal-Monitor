@@ -411,6 +411,13 @@ export class SimulationEngine {
       }
     }
 
+    const normalizedFallbackStrategy: StrategyType =
+      req.strategy === 'consecutive_3'
+        ? 'consecutive_candles'
+        : req.strategy === 'score_pro_v5' || !req.strategy
+          ? 'sma100_macd_rsi'
+          : req.strategy;
+
     const incomingPayloads: MonitorSlotPayload[] =
       Array.isArray(req.monitors) && req.monitors.length > 0
         ? req.monitors.slice(0, MAX_MONITOR_SLOTS)
@@ -420,7 +427,7 @@ export class SimulationEngine {
                 id: 'slot-1',
                 asset: req.asset.trim().toUpperCase(),
                 timeframe: req.timeframe || 60,
-                strategy: req.strategy || 'sma100_macd_rsi',
+                strategy: normalizedFallbackStrategy,
                 params: { consecutive_candles: req.params?.consecutive_candles ?? 3 },
                 script_name: req.script_name,
                 script_code: req.script_code,

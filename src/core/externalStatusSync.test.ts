@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { CONFLUENCIA_TOTAL_V3_CODE, DEFAULT_SCRIPTS } from './defaultScripts.ts';
 import {
   areCandleSeriesIdentical,
+  buildCandlesSignature,
   evaluateSlotFromCandles,
+  extractMultiAssetStatusFrames,
   findMatchingSlotsForMonitor,
   formatInitialDiagnosticLog,
   mergeExternalCandles,
@@ -351,3 +353,102 @@ test('evaluateSlotFromCandles emits CALL/PUT/WIN/LOSS shapes and liveTrigger for
   assert.ok(smaRes.callCount + smaRes.putCount >= 1, 'SMA100+MACD+RSI must emit CALL/PUT chart alerts');
   assert.ok(smaRes.shapes.some((s) => s.kind === 'signal'));
 });
+
+test('extractMultiAssetStatusFrames isolates candles_by_asset, last_candle_by_asset, and asset_errors with 310 candles per asset', () => {
+  const eurusdRaw = buildFlaskCandles(310, 1_798_000_000, 60);
+  const gbpusdRaw = buildFlaskCandles(310, 1_798_000_000, 60).map((c) => ({
+    ...c,
+    open: Number((Number(c.open) + 0.215).toFixed(5)),
+    high: Number((Number(c.high) + 0.215).toFixed(5)),
+    low: Number((Number(c.low) + 0.215).toFixed(5)),
+    close: Number((Number(c.close) + 0.215).toFixed(5)),
+  }));
+
+  const eurusdLast = {
+    ...eurusdRaw[309],
+    close: Number((Number(eurusdRaw[309].close) + 0.00025).toFixed(5)),
+  };
+  const gbpusdLast = {
+    ...gbpusdRaw[309],
+    close: Number((Number(gbpusdRaw[309].close) - 0.00019).toFixed(5)),
+  };
+
+  const extracted = extractMultiAssetStatusFrames({
+    asset: 'EURUSD-OTC',
+    assets: ['EURUSD-OTC', 'GBPUSD-OTC', 'ATIVO-FECHADO'],
+    timeframe: 60,
+    candles: eurusdRaw as never[],
+    last_candle: eurusdLast as never,
+    candles_by_asset: {
+      'EURUSD-OTC': eurusdRaw as never[],
+      'GBPUSD-OTC': gbpusdRaw as never[],
+    },
+    last_candle_by_asset: {
+      'EURUSD-OTC': eurusdLast as never,
+      'GBPUSD-OTC': gbpusdLast as never,
+    },
+    asset_errors: {
+      'ATIVO-FECHADO': 'Nenhuma vela retornada...',
+    },
+  });
+
+  assert.equal(extracted.hasMultiAssetPayload, true);
+  assert.equal(extracted.focusedAsset, 'EURUSD-OTC');
+  assert.equal(extracted.frames.length, 3);
+
+  const eurFrame = extracted.frames.find((f) => f.asset === 'EURUSD-OTC')!;
+  const gbpFrame = extracted.frames.find((f) => f.asset === 'GBPUSD-OTC')!;
+  const closedFrame = extracted.frames.find((f) => f.asset === 'ATIVO-FECHADO')!;
+
+  assert.equal(eurFrame.rawCandles.length, 310);
+  assert.equal(eurFrame.marketOpen, true);
+  assert.equal(eurFrame.assetError, null);
+
+  assert.equal(gbpFrame.rawCandles.length, 310);
+  assert.equal(gbpFrame.marketOpen, true);
+  assert.equal(gbpFrame.assetError, null);
+
+  // Strict isolation: closed asset NEVER inherits focused asset's top-level `candles`!
+  assert.equal(closedFrame.rawCandles.length, 0);
+  assert.equal(closedFrame.rawLastCandle, null);
+  assert.equal(closedFrame.marketOpen, false);
+  assert.equal(closedFrame.marketStatus, 'CLOSED');
+  assert.equal(closedFrame.assetError, 'Nenhuma vela retornada...');
+
+  // Merge each open asset independently and run Confluencia Total V3 (Coesa) over all 310 bars
+  const eurMerged = mergeExternalCandles([], eurFrame.rawCandles, eurFrame.rawLastCandle, 60);
+  const gbpMerged = mergeExternalCandles([], gbpFrame.rawCandles, gbpFrame.rawLastCandle, 60);
+  assert.equal(eurMerged.length, 310);
+  assert.equal(gbpMerged.length, 310);
+  assert.equal(eurMerged[309].close, eurusdLast.close);
+  assert.equal(gbpMerged[309].close, gbpusdLast.close);
+  assert.notEqual(eurMerged[309].close, gbpMerged[309].close);
+
+  const gbpEval = evaluateSlotFromCandles(
+    {
+      id: 'slot-gbp',
+      asset: 'GBPUSD-OTC',
+      timeframe: 60,
+      strategy: 'quadcode_script',
+      consecutiveCandles: 3,
+      scriptId: DEFAULT_SCRIPTS[0].id,
+      enabled: true,
+    },
+    gbpMerged,
+    DEFAULT_SCRIPTS,
+    60,
+  );
+  assert.equal(gbpEval.error, null);
+  assert.equal(gbpEval.overlayLineCount, 5);
+});
+
+test('buildCandlesSignature invalidates cache when penultimate candle finalizes on bar rollover', () => {
+  const base = normalizeExternalCandles(buildFlaskCandles(10, 1_798_000_000, 60), 60);
+  const sigBefore = buildCandlesSignature(base);
+  const mutatedPenultimate = base.map((c, idx) =>
+    idx === base.length - 2 ? { ...c, close: Number((c.close + 0.0005).toFixed(5)) } : c,
+  );
+  const sigAfter = buildCandlesSignature(mutatedPenultimate);
+  assert.notEqual(sigBefore, sigAfter);
+});
+

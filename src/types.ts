@@ -209,6 +209,8 @@ export interface ConnectRequest {
   password: string;
   telegram_token: string;
   telegram_chat_id: string;
+  bot_token?: string;
+  chat_id?: string;
   two_fa_code?: string;
 }
 
@@ -225,9 +227,13 @@ export interface StatusResponse {
   connected: boolean;
   monitoring: boolean;
   asset: string;
+  assets?: string[];
   timeframe: number;
-  last_candle?: Candle;
+  last_candle?: Candle | null;
   candles?: Candle[];
+  candles_by_asset?: Record<string, Candle[]>;
+  last_candle_by_asset?: Record<string, Candle | null>;
+  asset_errors?: Record<string, string>;
   monitors?: MonitorSlotStatus[];
   account_mode?: AccountMode;
   /** Alias returned by external Flask server.py ("PRACTICE" | "REAL") */
@@ -245,8 +251,10 @@ export interface StatusResponse {
 
 export interface MonitorStartRequest {
   asset?: string;
+  focused_asset?: string;
+  assets?: Array<string | { asset: string; timeframe?: number; enabled?: boolean }>;
   timeframe?: number;
-  strategy?: StrategyType;
+  strategy?: StrategyType | 'score_pro_v5' | 'consecutive_3';
   params?: {
     consecutive_candles?: number;
   };
@@ -261,19 +269,31 @@ export interface MonitorStartRequest {
   stop_loss?: number;
   telegram_token?: string;
   telegram_chat_id?: string;
+  bot_token?: string;
+  chat_id?: string;
 }
 
 export interface MonitorActionResponse {
   ok?: boolean;
   monitoring?: boolean;
+  asset?: string;
+  assets?: string[];
   message?: string;
   active_count?: number;
   auto_trade?: boolean;
 }
 
+export interface MonitorFocusResponse {
+  ok: boolean;
+  asset: string;
+  message?: string;
+}
+
 export interface TelegramTestRequest {
   telegram_token: string;
   telegram_chat_id: string;
+  bot_token?: string;
+  chat_id?: string;
 }
 
 export interface TelegramSendRequest {
@@ -292,6 +312,7 @@ export interface TelegramTestResponse {
 
 export interface TelegramDetectResponse {
   ok: boolean;
+  chat_id?: string;
   bot_username?: string;
   bot_name?: string;
   chats?: Array<{ chat_id: string; title: string; type: string }>;

@@ -5,8 +5,10 @@ import {
   buildSimulatedAssetCatalog,
   classifyAssetCategory,
   computeAssetCompositeScore,
+  normalizeBackendAssetsPayload,
   selectTop10VolatileBestRated,
 } from './assetCatalog.ts';
+import { backendApi, normalizeTelegramDetectPayload } from './apiClient.ts';
 import { isSimulatedMarketOpen } from './simulator.ts';
 
 test('ASSET_METADATA_BY_SYMBOL provides complete multi-category catalog including 55+ stocks', () => {
@@ -80,3 +82,93 @@ test('selectTop10VolatileBestRated picks strictly OPEN top 10 ordered by volatil
     'High-volatility open US stocks should enter Top 10 during NYSE trading hours',
   );
 });
+
+test('normalizeBackendAssetsPayload enriches Flask server.py GET /api/assets string array response', () => {
+  const res = normalizeBackendAssetsPayload({
+    assets: ['EURUSD-OTC', 'GBPUSD-OTC', 'BTCUSD', 'NEWPAIR-OTC', 'eurusd-otc'],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.assets.length, 4);
+  assert.equal(res.open_count, 4);
+
+  const bySymbol = new Map(res.assets.map((a) => [a.symbol, a]));
+  assert.equal(bySymbol.get('EURUSD-OTC')?.category, 'otc');
+  assert.equal(bySymbol.get('BTCUSD')?.category, 'crypto');
+  assert.equal(bySymbol.get('NEWPAIR-OTC')?.category, 'otc');
+  assert.equal(bySymbol.get('NEWPAIR-OTC')?.is_open, true);
+});
+
+test('normalizeTelegramDetectPayload handles Flask server.py { ok, chat_id, chats } format', () => {
+  const parsed = normalizeTelegramDetectPayload({
+    ok: true,
+    chat_id: '987654321',
+    chats: [{ id: 987654321, first_name: 'Alisson', type: 'private' }],
+  });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.chat_id, '987654321');
+  assert.equal(parsed.chats?.[0]?.chat_id, '987654321');
+  assert.equal(parsed.chats?.[0]?.title, 'Alisson');
+});
+
+test('backendApi calls Flask server.py /health, /api/monitor/focus, /api/assets, and /api/telegram/test with exact contract payloads', async () => {
+  const calls: Array<{ url: string; method: string; body: unknown }> = [];
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({ url, method, body });
+
+    let payload: unknown = { ok: true };
+    if (url.endsWith('/health')) {
+      payload = { ok: true, service: 'IQ Signal Monitor Backend', max_assets: 10 };
+    } else if (url.endsWith('/api/monitor/focus')) {
+      payload = { ok: true, asset: 'GBPUSD-OTC' };
+    } else if (url.endsWith('/api/assets')) {
+      payload = { assets: ['EURUSD-OTC', 'GBPUSD-OTC'] };
+    } else if (url.endsWith('/api/telegram/test')) {
+      payload = { ok: true, message: 'Mensagem de teste enviada ao Telegram!' };
+    }
+
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const base = 'https://demo-tunnel.trycloudflare.com/';
+    const health = await backendApi.getHealth(base);
+    assert.equal(health.ok, true);
+    assert.equal(health.service, 'IQ Signal Monitor Backend');
+    assert.equal(health.max_assets, 10);
+
+    const focus = await backendApi.focusMonitor(base, 'gbpusd-otc');
+    assert.deepEqual(focus, { ok: true, asset: 'GBPUSD-OTC' });
+
+    const assets = await backendApi.getAssets(base);
+    assert.equal(assets.ok, true);
+    assert.equal(assets.assets.length, 2);
+
+    const tg = await backendApi.testTelegram(base, {
+      telegram_token: '123:ABC',
+      telegram_chat_id: '555666',
+    });
+    assert.equal(tg.ok, true);
+
+    assert.equal(calls[0].url, 'https://demo-tunnel.trycloudflare.com/health');
+    assert.equal(calls[1].url, 'https://demo-tunnel.trycloudflare.com/api/monitor/focus');
+    assert.deepEqual(calls[1].body, { asset: 'GBPUSD-OTC' });
+    assert.equal(calls[2].url, 'https://demo-tunnel.trycloudflare.com/api/assets');
+    assert.deepEqual(calls[3].body, {
+      bot_token: '123:ABC',
+      chat_id: '555666',
+      telegram_token: '123:ABC',
+      telegram_chat_id: '555666',
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

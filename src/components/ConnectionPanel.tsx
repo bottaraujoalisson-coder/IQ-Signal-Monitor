@@ -87,7 +87,7 @@ export function ConnectionPanel({
           <p className="text-xs text-slate-400 mt-0.5">
             {mode === 'simulation'
               ? 'Ambiente simulado ativo: teste todo o fluxo sem conectar na IQ Option.'
-              : 'Conexão real via protocolo iqoptionapi (integrado neste servidor ou Python local).'}
+              : 'Conexão real via Flask server.py (Termux :8000 / Cloudflare Tunnel *.trycloudflare.com).'}
           </p>
         </div>
       </div>
@@ -123,7 +123,7 @@ export function ConnectionPanel({
                 value={values.backendUrl}
                 onChange={(e) => onChange({ backendUrl: e.target.value })}
                 disabled={connected}
-                placeholder="http://localhost:8000"
+                placeholder="https://seu-tunel.trycloudflare.com ou http://localhost:8000"
                 className="w-full rounded-lg bg-[#0B1019] border border-slate-800 px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:opacity-60"
               />
               <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Atalhos de URL do backend">
@@ -149,7 +149,7 @@ export function ConnectionPanel({
                       : 'bg-[#0B1019] border-slate-800 text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Python Local (:8000)
+                  Termux / Local (:8000)
                 </button>
                 <a
                   href="/api/download/server-py"

@@ -1,4 +1,5 @@
-fastapi>=0.115.0
-uvicorn>=0.32.0
+flask>=3.0.0
+flask-cors>=5.0.0
 requests>=2.32.0
-git+https://github.com/Lu-Yi-Hsun/iqoptionapi.git
+websocket-client==0.56
+iqoptionapi==7.1.1

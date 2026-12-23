@@ -1,215 +1,313 @@
 """
-IQ Signal Monitor — Backend Local Python (FastAPI + iqoptionapi)
-=================================================================
-Recursos:
-- Inicializa SEMPRE na conta PRACTICE (api.change_balance("PRACTICE")).
-- Troca segura de conta PRACTICE / REAL via POST /api/account/mode.
-- Leitura em tempo real a cada 1 segundo com disparo 10 segundos antes do fechamento da vela.
-- Estratégias: SMA 100 + MACD + RSI, Velas Consecutivas e Personalizada (até 10 ativos).
-- Modo Apenas Sinais (padrão) ou Sinais + Auto-Trade (Binária/Turbo e Digital).
-- Trava rigorosa de Stop Win e Stop Loss diários com pausa automática + alerta no Telegram.
-- Rastreamento de WIN / LOSS / EMPATE no histórico e envio do resultado ao Telegram.
+IQ Signal Monitor — Backend de Produção (Python Puro + Flask + iqoptionapi==7.1.1)
+===================================================================================
+Projetado para execução direta no Android via Termux (aarch64, Python 3.14)
+exposto via Cloudflare Tunnel (`cloudflared tunnel --url http://localhost:8000`).
 
-Execução:
-    pip install fastapi uvicorn requests git+https://github.com/iqoptionapi/iqoptionapi.git
-    uvicorn server:app --host 0.0.0.0 --port 8000
+Características principais:
+- Zero FastAPI/Pydantic/NumPy/Pandas ou extensões compiladas em C++/Rust.
+- Compressão HTTP gzip nativa (>= 1024 bytes) para respostas JSON no túnel.
+- Estado global em memória protegido por `threading.Lock()` (`state_lock`):
+  rotas GET (`/api/status`, `/api/candles`, `/api/signals`, `/api/assets`,
+  `/api/account/balance`) respondem instantaneamente sem bloquear na IQ Option.
+- Multi-ativo real (até 10 ativos simultâneos):
+  INITIAL_CANDLES = 350, STATUS_CANDLES = 310, pausa de 0.15s entre streams,
+  atualização a cada 2s via `get_realtime_candles` e isolamento em `asset_errors`.
+- Compatível com `iqoptionapi==7.1.1`:
+  proteção `hasattr(api, "set_max_reconnect")` e `update_ACTIVES_OPCODE()` em
+  thread daemon em background após `/api/connect`.
+- Segurança de conta: `/api/connect` inicia SEMPRE em `PRACTICE`; troca para
+  `REAL` apenas via chamada explícita a `POST /api/account/mode`.
 """
 
 from __future__ import annotations
 
+import gzip
+import html
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional
+from typing import Any, Optional
 
 import requests
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from flask import Flask, Response, jsonify, request
+from flask_cors import CORS
 
 try:
     from iqoptionapi.stable_api import IQ_Option  # type: ignore
+    import iqoptionapi.constants as iq_constants  # type: ignore
 except ImportError:
     IQ_Option = None  # type: ignore
-
-
-POLL_INTERVAL_SECONDS = 1.0
-PRE_CLOSE_TRIGGER_SECONDS = 10
-MAX_MONITOR_SLOTS = 10
-
-app = FastAPI(title="IQ Signal Monitor Backend", version="3.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    iq_constants = None  # type: ignore
 
 
 # ---------------------------------------------------------------------------
-# Modelos de Requisição / Resposta
+# Constantes de Arquitetura
 # ---------------------------------------------------------------------------
-class ConnectRequest(BaseModel):
-    email: str
-    password: str
-    telegram_token: str = ""
-    telegram_chat_id: str = ""
-    two_fa_code: Optional[str] = None
+SERVICE_NAME = "IQ Signal Monitor Backend"
+MAX_ASSETS = 10
+INITIAL_CANDLES = 350
+STATUS_CANDLES = 310
+MAX_SIGNALS = 100
+STREAM_INIT_DELAY_SEC = 0.15
+MONITOR_INTERVAL_SEC = 2.0
+BALANCE_SYNC_INTERVAL_SEC = 10.0
+PRE_CLOSE_TRIGGER_SEC = 12
+GZIP_MIN_BYTES = 1024
 
+DEFAULT_FALLBACK_ASSETS = [
+    "EURUSD-OTC",
+    "GBPUSD-OTC",
+    "USDJPY-OTC",
+    "EURJPY-OTC",
+    "GBPJPY-OTC",
+    "AUDCAD-OTC",
+    "EURGBP-OTC",
+    "USDCHF-OTC",
+    "NZDUSD-OTC",
+    "EURUSD",
+    "GBPUSD",
+    "USDJPY",
+    "EURJPY",
+    "GBPJPY",
+    "AUDUSD",
+    "USDCAD",
+    "BTCUSD",
+    "ETHUSD",
+    "XAUUSD",
+]
 
-class AccountModeRequest(BaseModel):
-    mode: Literal["PRACTICE", "REAL"]
-
-
-class MonitorSlotPayload(BaseModel):
-    id: str = "slot-1"
-    asset: str = ""
-    timeframe: int = 60
-    strategy: str = "sma100_macd_rsi"
-    params: dict[str, Any] = Field(default_factory=dict)
-    script_name: Optional[str] = None
-    script_code: Optional[str] = None
-
-
-class MonitorStartRequest(BaseModel):
-    asset: str = ""
-    timeframe: int = 60
-    strategy: str = "sma100_macd_rsi"
-    params: dict[str, Any] = Field(default_factory=dict)
-    auto_trade: bool = False
-    market_type: Literal["binary", "digital"] = "binary"
-    amount: float = 2.0
-    expiration: int = 1
-    stop_win: float = 20.0
-    stop_loss: float = 10.0
-    monitors: Optional[list[MonitorSlotPayload]] = None
-    telegram_token: Optional[str] = None
-    telegram_chat_id: Optional[str] = None
-
-
-class TelegramTestRequest(BaseModel):
-    telegram_token: str
-    telegram_chat_id: str
-
-
-class TelegramSendRequest(BaseModel):
-    telegram_token: str
-    telegram_chat_id: str
-    text: str
-
-
-class TelegramDetectRequest(BaseModel):
-    telegram_token: str
+app = Flask(__name__)
+CORS(app, resources={r"/*": {"origins": "*"}})
 
 
 # ---------------------------------------------------------------------------
-# Utilitários de Telegram e Estratégias
+# Compressão HTTP Gzip Nativa (>= 1024 bytes)
 # ---------------------------------------------------------------------------
-def extract_chats_from_updates(updates_result: list[dict[str, Any]]) -> list[dict[str, str]]:
-    chats: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for item in updates_result:
-        chat = (
-            (item.get("message") or {}).get("chat")
-            or (item.get("edited_message") or {}).get("chat")
-            or (item.get("channel_post") or {}).get("chat")
-            or (item.get("edited_channel_post") or {}).get("chat")
-            or (item.get("my_chat_member") or {}).get("chat")
-            or (item.get("chat_member") or {}).get("chat")
-            or ((item.get("callback_query") or {}).get("message") or {}).get("chat")
-        )
-        if chat and chat.get("id") is not None:
-            cid = str(chat["id"])
-            if cid not in seen:
-                seen.add(cid)
-                chats.append({
-                    "chat_id": cid,
-                    "title": chat.get("title") or chat.get("first_name") or chat.get("username") or cid,
-                    "type": chat.get("type", "private"),
-                })
-    return chats
+@app.after_request
+def compress_json_response(response: Response) -> Response:
+    if (
+        response.direct_passthrough
+        or response.status_code < 200
+        or response.status_code >= 300
+        or "Content-Encoding" in response.headers
+    ):
+        return response
+
+    content_type = (response.content_type or "").lower()
+    if "application/json" not in content_type:
+        return response
+
+    vary_existing = response.headers.get("Vary") or ""
+    if "accept-encoding" not in vary_existing.lower():
+        response.headers["Vary"] = f"{vary_existing}, Accept-Encoding".strip(", ")
+
+    accept_encoding = (request.headers.get("Accept-Encoding") or "").lower()
+    if "gzip" not in accept_encoding:
+        return response
+
+    raw_data = response.get_data()
+    if len(raw_data) < GZIP_MIN_BYTES:
+        return response
+
+    compressed = gzip.compress(raw_data, compresslevel=6)
+    if len(compressed) >= len(raw_data):
+        return response
+
+    response.set_data(compressed)
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(compressed))
+    return response
 
 
-def send_telegram_detailed(token: str, chat_id: str, text: str) -> tuple[bool, Optional[str], Optional[str]]:
-    clean_token = token.strip()
-    clean_chat_id = chat_id.strip()
-    if not clean_token or not clean_chat_id:
-        return False, "Informe o Bot Token e o Chat ID numérico do Telegram.", None
-    url = f"https://api.telegram.org/bot{clean_token}/sendMessage"
+# ---------------------------------------------------------------------------
+# Estado Global em Memória + Locks
+# ---------------------------------------------------------------------------
+state_lock = threading.Lock()
+iq_action_lock = threading.Lock()
+stop_event = threading.Event()
+monitor_thread: Optional[threading.Thread] = None
+
+state: dict[str, Any] = {
+    "session_id": "",
+    "api": None,
+    "pending_2fa_api": None,
+    "connected": False,
+    "monitoring": False,
+    "mode": "PRACTICE",
+    "balance": 0.0,
+    "session_pnl": 0.0,
+    "wins": 0,
+    "losses": 0,
+    "ties": 0,
+    "focused_asset": "EURUSD-OTC",
+    "assets": [],
+    "timeframe": 60,
+    "strategy": "score_pro_v5",
+    "auto_trade": False,
+    "market_type": "binary",
+    "amount": 2.0,
+    "expiration": 1,
+    "stop_win": 0.0,
+    "stop_loss": 0.0,
+    "stop_reason": "",
+    "telegram_token": "",
+    "telegram_chat_id": "",
+    "available_assets": list(DEFAULT_FALLBACK_ASSETS),
+    "candles_buffer": {},       # dict[asset, list[candle_dict]] (até 350 velas por ativo)
+    "last_candle_by_asset": {}, # dict[asset, candle_dict]
+    "asset_errors": {},         # dict[asset, str]
+    "last_signal_bar": {},      # dict[asset, int] (evita duplicar sinal na mesma vela)
+    "signals": [],              # últimos 100 sinais/ordens
+    "last_error": "",
+}
+
+
+# ---------------------------------------------------------------------------
+# Utilitários Puros (Velas, Indicadores em Python Puro e Telegram HTML)
+# ---------------------------------------------------------------------------
+def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
-        resp = requests.post(
-            url,
-            json={"chat_id": clean_chat_id, "text": text},
-            timeout=10,
-        )
-        data = resp.json()
-        if resp.ok and data.get("ok"):
-            return True, None, None
-        desc = str(data.get("description") or "Falha ao enviar mensagem pelo Telegram.")
-        try:
-            me = requests.get(f"https://api.telegram.org/bot{clean_token}/getMe", timeout=6).json()
-            bot_user = str((me.get("result") or {}).get("username") or "")
-            upd = requests.get(f"https://api.telegram.org/bot{clean_token}/getUpdates", timeout=6).json()
-            chats = extract_chats_from_updates(upd.get("result", [])) if upd.get("ok") else []
-            first_cid = chats[0]["chat_id"] if chats else None
-            if bot_user and clean_chat_id.lstrip("@").lower() == bot_user.lower():
-                if first_cid:
-                    return (
-                        False,
-                        f'"{clean_chat_id}" é o @username do próprio bot (@{bot_user}). Use seu Chat ID numérico detectado: {first_cid}.',
-                        first_cid,
-                    )
-                return (
-                    False,
-                    f'"{clean_chat_id}" é o @username do próprio bot (@{bot_user}). Abra @{bot_user} no Telegram, envie /start e clique em "Detectar Chat ID".',
-                    None,
-                )
-            if first_cid and "chat not found" in desc.lower():
-                return (
-                    False,
-                    f'Chat "{clean_chat_id}" não encontrado. Chat ID detectado via /start: {first_cid}.',
-                    first_cid,
-                )
-        except Exception:
-            pass
-        return False, desc, None
-    except Exception as exc:
-        return False, str(exc), None
+        if val is None or val == "":
+            return default
+        num = float(val)
+        return num if num == num else default
+    except (TypeError, ValueError):
+        return default
 
 
-def send_telegram_message(token: str, chat_id: str, text: str) -> bool:
-    ok, _, _ = send_telegram_detailed(token, chat_id, text)
-    return ok
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
 
 
-def normalize_candle(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize_unix_sec(ts_val: Any) -> int:
+    raw = _safe_int(ts_val, 0)
+    if raw <= 0:
+        return 0
+    if raw > 10_000_000_000_000_000:  # nanossegundos (`at` da IQ Option)
+        return raw // 1_000_000_000
+    if raw > 10_000_000_000:          # milissegundos
+        return raw // 1_000
+    return raw
+
+
+def normalize_candle(raw: Any, timeframe_sec: int = 60) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+
+    open_p = _safe_float(raw.get("open"), -1.0)
+    close_p = _safe_float(raw.get("close"), -1.0)
+    if open_p <= 0 or close_p <= 0:
+        return None
+
+    raw_high = _safe_float(raw.get("high", raw.get("max", max(open_p, close_p))), max(open_p, close_p))
+    raw_low = _safe_float(raw.get("low", raw.get("min", min(open_p, close_p))), min(open_p, close_p))
+    high_p = max(raw_high, open_p, close_p)
+    low_p = min(raw_low, open_p, close_p) if raw_low > 0 else min(open_p, close_p)
+    vol = max(0.0, _safe_float(raw.get("volume"), 0.0))
+
+    tf = max(1, int(timeframe_sec or 60))
+    from_sec = _normalize_unix_sec(raw.get("from") or raw.get("time"))
+    to_sec = _normalize_unix_sec(raw.get("to"))
+    at_sec = _normalize_unix_sec(raw.get("at"))
+
+    if from_sec <= 0 and to_sec > tf:
+        from_sec = to_sec - tf
+    elif from_sec <= 0 and at_sec > 0:
+        from_sec = (at_sec // tf) * tf
+
+    if from_sec <= 0:
+        return None
+
+    if to_sec <= from_sec:
+        to_sec = from_sec + tf
+
     return {
-        "open": float(raw.get("open", 0.0)),
-        "close": float(raw.get("close", 0.0)),
-        "high": float(raw.get("max", raw.get("high", raw.get("close", 0.0)))),
-        "low": float(raw.get("min", raw.get("low", raw.get("close", 0.0)))),
-        "volume": float(raw.get("volume", 0.0)),
-        "to": int(raw.get("to", int(time.time()))),
+        "time": from_sec,
+        "from": from_sec,
+        "to": to_sec,
+        "open": open_p,
+        "high": high_p,
+        "low": low_p,
+        "close": close_p,
+        "volume": vol,
     }
 
 
-def compute_ema(values: list[float], period: int) -> list[Optional[float]]:
-    out: list[Optional[float]] = [None] * len(values)
-    if period <= 0 or len(values) < period:
+def merge_candle_buffers(
+    existing: list[dict[str, Any]],
+    incoming: list[Any],
+    timeframe_sec: int = 60,
+    max_candles: int = INITIAL_CANDLES,
+) -> list[dict[str, Any]]:
+    by_from: dict[int, dict[str, Any]] = {}
+    for c in existing:
+        if isinstance(c, dict) and isinstance(c.get("from"), int):
+            by_from[c["from"]] = c
+
+    for item in incoming:
+        norm = normalize_candle(item, timeframe_sec)
+        if norm is not None:
+            by_from[norm["from"]] = norm
+
+    ordered = [by_from[k] for k in sorted(by_from.keys())]
+    if len(ordered) > max_candles:
+        return ordered[-max_candles:]
+    return ordered
+
+
+def read_actives_opcodes() -> list[str]:
+    names: set[str] = set()
+    if iq_constants is not None:
+        actives_dict = getattr(iq_constants, "ACTIVES", None)
+        if isinstance(actives_dict, dict):
+            for k in actives_dict.keys():
+                clean = str(k).strip().upper()
+                if clean:
+                    names.add(clean)
+    if not names:
+        names.update(DEFAULT_FALLBACK_ASSETS)
+    return sorted(names)
+
+
+def resolve_opcode_symbol(asset: str) -> tuple[str, bool]:
+    clean = asset.strip().upper()
+    if not clean:
+        return "", False
+    if iq_constants is None:
+        return clean, True
+    actives_dict = getattr(iq_constants, "ACTIVES", None)
+    if not isinstance(actives_dict, dict) or not actives_dict:
+        return clean, True
+    if clean in actives_dict:
+        return clean, True
+    for key in actives_dict.keys():
+        if str(key).strip().upper() == clean:
+            return str(key), True
+    return clean, False
+
+
+def compute_ema_series(values: list[float], period: int) -> list[Optional[float]]:
+    n = len(values)
+    out: list[Optional[float]] = [None] * n
+    if period <= 0 or n < period:
         return out
     k = 2.0 / (period + 1.0)
-    ema = sum(values[:period]) / period
-    out[period - 1] = ema
-    for idx in range(period, len(values)):
-        ema = values[idx] * k + ema * (1.0 - k)
-        out[idx] = ema
+    ema_val = sum(values[:period]) / float(period)
+    out[period - 1] = ema_val
+    for i in range(period, n):
+        ema_val = (values[i] * k) + (ema_val * (1.0 - k))
+        out[i] = ema_val
     return out
 
 
-def compute_rsi(values: list[float], period: int = 14) -> Optional[float]:
+def compute_rsi_last(values: list[float], period: int = 14) -> Optional[float]:
     if len(values) <= period:
         return None
     gains = 0.0
@@ -219,110 +317,111 @@ def compute_rsi(values: list[float], period: int = 14) -> Optional[float]:
         if diff >= 0:
             gains += diff
         else:
-            losses += -diff
-    avg_gain = gains / period
-    avg_loss = losses / period
+            losses -= diff
+    avg_gain = gains / float(period)
+    avg_loss = losses / float(period)
     for i in range(period + 1, len(values)):
         diff = values[i] - values[i - 1]
         gain = diff if diff > 0 else 0.0
         loss = -diff if diff < 0 else 0.0
-        avg_gain = (avg_gain * (period - 1) + gain) / period
-        avg_loss = (avg_loss * (period - 1) + loss) / period
+        avg_gain = ((avg_gain * (period - 1)) + gain) / float(period)
+        avg_loss = ((avg_loss * (period - 1)) + loss) / float(period)
     if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def get_expiration_minutes_for_timeframe(timeframe_sec: int) -> int:
-    if timeframe_sec >= 900:
-        return 15
-    if timeframe_sec >= 300:
-        return 5
-    return 1
-
-
-def get_standard_candle_bounds(now_sec: int, timeframe_sec: int) -> tuple[int, int, int]:
-    tf = max(60, int(timeframe_sec))
-    candle_from = (int(now_sec) // tf) * tf
-    candle_to = candle_from + tf
-    seconds_left = max(1, candle_to - int(now_sec))
-    return candle_from, candle_to, seconds_left
-
-
-def evaluate_sma100_macd_rsi(candles: list[dict[str, Any]]) -> Optional[str]:
-    if len(candles) < 106:
+def evaluate_consecutive_3(candles: list[dict[str, Any]], threshold: int = 3) -> Optional[str]:
+    need = max(2, int(threshold))
+    if len(candles) < need:
         return None
-    closes = [c["close"] for c in candles]
-    sma100 = sum(closes[-100:]) / 100.0
-    prev_sma100 = sum(closes[-101:-1]) / 100.0
-    ema12 = compute_ema(closes, 12)
-    ema26 = compute_ema(closes, 26)
-
-    macd_vals: list[float] = []
-    for a, b in zip(ema12, ema26):
-        if a is not None and b is not None:
-            macd_vals.append(a - b)
-
-    if len(macd_vals) < 12:
-        return None
-
-    sig_line = compute_ema(macd_vals, 9)
-    if sig_line[-1] is None or sig_line[-2] is None or sig_line[-3] is None:
-        return None
-
-    hist = macd_vals[-1] - sig_line[-1]
-    prev_hist = macd_vals[-2] - sig_line[-2]
-    prev_prev_hist = macd_vals[-3] - sig_line[-3]
-    rsi = compute_rsi(closes, 14)
-    if rsi is None:
-        return None
-
-    last_candle = candles[-1]
-    last_close = last_candle["close"]
-    last_open = last_candle["open"]
-    is_bull_candle = last_close > last_open
-    is_bear_candle = last_close < last_open
-
-    bull_impulse = hist > 0 and hist > prev_hist and (prev_hist <= 0 or prev_hist <= prev_prev_hist)
-    bear_impulse = hist < 0 and hist < prev_hist and (prev_hist >= 0 or prev_hist >= prev_prev_hist)
-
-    if (
-        is_bull_candle
-        and last_close > sma100
-        and sma100 >= prev_sma100
-        and bull_impulse
-        and 52.0 <= rsi <= 68.0
-    ):
-        return "CALL"
-    if (
-        is_bear_candle
-        and last_close < sma100
-        and sma100 <= prev_sma100
-        and bear_impulse
-        and 32.0 <= rsi <= 48.0
-    ):
-        return "PUT"
-    return None
-
-
-def evaluate_consecutive_candles(candles: list[dict[str, Any]], threshold: int) -> Optional[str]:
-    safe_n = max(2, int(threshold))
-    if len(candles) < safe_n:
-        return None
-    recent = candles[-safe_n:]
+    recent = candles[-need:]
     if len(candles) >= 10:
         sample = candles[-10:]
-        avg_range = sum(max(0.0, c["high"] - c["low"]) for c in sample) / len(sample)
+        avg_range = sum(max(0.0, c["high"] - c["low"]) for c in sample) / float(len(sample))
         last_body = abs(recent[-1]["close"] - recent[-1]["open"])
         if avg_range > 0 and last_body < avg_range * 0.12:
             return None
-    bulls = all(c["close"] > c["open"] for c in recent)
-    bears = all(c["close"] < c["open"] for c in recent)
-    if bulls:
+    if all(c["close"] > c["open"] for c in recent):
         return "PUT"
-    if bears:
+    if all(c["close"] < c["open"] for c in recent):
         return "CALL"
+    return None
+
+
+def evaluate_score_pro_v5(candles: list[dict[str, Any]]) -> Optional[str]:
+    """
+    Motor em Python puro (sem NumPy/Pandas) com confluência de tendência (EMA 21/50/200),
+    RSI 14, impulso MACD e confirmação de corpo/candle.
+    """
+    if len(candles) < 60:
+        return None
+
+    closes = [float(c["close"]) for c in candles]
+    ema21 = compute_ema_series(closes, 21)
+    ema50 = compute_ema_series(closes, 50)
+    ema200 = compute_ema_series(closes, 200)
+    ema12 = compute_ema_series(closes, 12)
+    ema26 = compute_ema_series(closes, 26)
+    rsi = compute_rsi_last(closes, 14)
+
+    e21 = ema21[-1]
+    e50 = ema50[-1]
+    e50_prev = ema50[-4] if len(ema50) >= 4 else None
+    if e21 is None or e50 is None or e50_prev is None or rsi is None:
+        return None
+
+    macd_vals = [a - b for a, b in zip(ema12, ema26) if a is not None and b is not None]
+    if len(macd_vals) < 12:
+        return None
+    sig_vals = compute_ema_series(macd_vals, 9)
+    if sig_vals[-1] is None or sig_vals[-2] is None:
+        return None
+
+    hist = macd_vals[-1] - sig_vals[-1]
+    prev_hist = macd_vals[-2] - sig_vals[-2]
+
+    last = candles[-1]
+    body = abs(last["close"] - last["open"])
+    rng = max(last["high"] - last["low"], 1e-9)
+    if (body / rng) < 0.30:
+        return None
+
+    e200 = ema200[-1]
+    macro_up = True if e200 is None else (e50 > e200)
+    macro_down = True if e200 is None else (e50 < e200)
+
+    score_call = 0
+    if e21 > e50 and e50 >= e50_prev:
+        score_call += 2
+    if macro_up:
+        score_call += 1
+    if 42.0 <= rsi <= 68.0:
+        score_call += 1
+    if hist > prev_hist or macd_vals[-1] > sig_vals[-1]:
+        score_call += 1
+    if last["close"] > last["open"] and last["close"] > e21:
+        score_call += 1
+
+    if score_call >= 5 and last["close"] > last["open"]:
+        return "CALL"
+
+    score_put = 0
+    if e21 < e50 and e50 <= e50_prev:
+        score_put += 2
+    if macro_down:
+        score_put += 1
+    if 32.0 <= rsi <= 58.0:
+        score_put += 1
+    if hist < prev_hist or macd_vals[-1] < sig_vals[-1]:
+        score_put += 1
+    if last["close"] < last["open"] and last["close"] < e21:
+        score_put += 1
+
+    if score_put >= 5 and last["close"] < last["open"]:
+        return "PUT"
+
     return None
 
 
@@ -335,875 +434,1142 @@ def evaluate_outcome(direction: str, entry_price: float, exit_price: float) -> s
     return "WIN" if diff < 0 else "LOSS"
 
 
+def extract_chats_from_updates(updates_result: list[Any]) -> list[dict[str, str]]:
+    chats: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in updates_result:
+        if not isinstance(item, dict):
+            continue
+        chat = (
+            (item.get("message") or {}).get("chat")
+            or (item.get("edited_message") or {}).get("chat")
+            or (item.get("channel_post") or {}).get("chat")
+            or (item.get("edited_channel_post") or {}).get("chat")
+            or (item.get("my_chat_member") or {}).get("chat")
+            or (item.get("chat_member") or {}).get("chat")
+            or ((item.get("callback_query") or {}).get("message") or {}).get("chat")
+        )
+        if isinstance(chat, dict) and chat.get("id") is not None:
+            cid = str(chat["id"]).strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                title = (
+                    chat.get("title")
+                    or chat.get("first_name")
+                    or chat.get("username")
+                    or cid
+                )
+                chats.append(
+                    {
+                        "chat_id": cid,
+                        "title": str(title),
+                        "type": str(chat.get("type") or "private"),
+                    }
+                )
+    return chats
+
+
+def send_telegram_html(token: str, chat_id: str, html_text: str) -> tuple[bool, str]:
+    clean_token = (token or "").strip()
+    clean_chat = (chat_id or "").strip()
+    if not clean_token or not clean_chat:
+        return False, "Informe o Bot Token e o Chat ID do Telegram."
+
+    url = f"https://api.telegram.org/bot{clean_token}/sendMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": clean_chat,
+                "text": html_text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=10,
+        )
+        payload = resp.json() if resp.content else {}
+        if resp.ok and isinstance(payload, dict) and payload.get("ok"):
+            return True, ""
+        desc = (
+            str(payload.get("description"))
+            if isinstance(payload, dict) and payload.get("description")
+            else f"Erro HTTP {resp.status_code} ao enviar ao Telegram."
+        )
+        return False, desc
+    except Exception as exc:
+        return False, str(exc)
+
+
 # ---------------------------------------------------------------------------
-# Estado do Robô em Memória (nenhuma credencial é gravada em disco)
+# Background Threads: Opcodes Assíncronos, Resolução de Ordens e monitor_loop
 # ---------------------------------------------------------------------------
-class BotState:
-    def __init__(self) -> None:
-        self.lock = threading.RLock()
-        self.api: Any = None
-        self.connected = False
-        self.monitoring = False
-        self.account_mode: Literal["PRACTICE", "REAL"] = "PRACTICE"
-        self.balance: float = 0.0
-        self.session_pnl: float = 0.0
-        self.wins: int = 0
-        self.losses: int = 0
-        self.ties: int = 0
-        self.stop_reason: Optional[str] = None
+def _update_actives_opcode_daemon(api: Any, expected_session_id: str) -> None:
+    """
+    `api.update_ACTIVES_OPCODE()` leva ~15-20s na `iqoptionapi==7.1.1`.
+    Roda em thread daemon logo após `/api/connect` para nunca travar o login.
+    """
+    try:
+        if hasattr(api, "update_ACTIVES_OPCODE"):
+            api.update_ACTIVES_OPCODE()
+        updated_assets = read_actives_opcodes()
+        with state_lock:
+            if state["session_id"] == expected_session_id and updated_assets:
+                state["available_assets"] = updated_assets
+    except Exception:
+        pass
 
-        self.auto_trade: bool = False
-        self.market_type: Literal["binary", "digital"] = "binary"
-        self.amount: float = 2.0
-        self.expiration: int = 1
-        self.stop_win: float = 20.0
-        self.stop_loss: float = 10.0
 
-        self.telegram_token: str = ""
-        self.telegram_chat_id: str = ""
-        self.slots: list[dict[str, Any]] = []
-        self.signals: list[dict[str, Any]] = []
-        self.open_assets_cache: dict[str, dict[str, Any]] = {}
-        self.open_assets_updated_at: float = 0.0
-        self.stop_event = threading.Event()
-        self.worker_thread: Optional[threading.Thread] = None
+def _check_risk_limit_locked() -> Optional[str]:
+    stop_w = float(state.get("stop_win") or 0.0)
+    stop_l = float(state.get("stop_loss") or 0.0)
+    pnl = float(state.get("session_pnl") or 0.0)
+    if stop_w > 0 and pnl >= stop_w:
+        return f"Stop Win atingido (+${pnl:.2f} >= ${stop_w:.2f}). Monitoramento pausado."
+    if stop_l > 0 and pnl <= -abs(stop_l):
+        return f"Stop Loss atingido (-${abs(pnl):.2f} <= -${abs(stop_l):.2f}). Monitoramento pausado."
+    return None
 
-    def refresh_open_assets(self, force: bool = False) -> list[dict[str, Any]]:
-        now = time.time()
-        if not force and self.open_assets_cache and (now - self.open_assets_updated_at) < 30.0:
-            items = list(self.open_assets_cache.values())
-            items.sort(key=lambda x: (not x["is_open"], -x.get("score", 0), -x.get("volatility", 0), x["symbol"]))
-            return items
 
-        if not self.api or not self.connected:
-            return []
+def _resolve_signal_outcome_daemon(
+    expected_session_id: str,
+    signal_id: str,
+    asset: str,
+    direction: str,
+    entry_price: float,
+    order_id: Optional[str],
+    market_type: str,
+    amount: float,
+    expiration_min: int,
+    timeframe_sec: int,
+    entry_candle_to: int,
+) -> None:
+    try:
+        outcome = "TIE"
+        pnl: Optional[float] = None
+        exit_price: Optional[float] = None
 
-        catalog: dict[str, dict[str, Any]] = {}
-        profits: dict[str, Any] = {}
-        try:
-            profits = self.api.get_all_profit() or {}
-        except Exception:
-            profits = {}
+        with state_lock:
+            api = state["api"] if state["session_id"] == expected_session_id else None
 
-        def classify_cat(sym: str, markets: list[str]) -> str:
-            if sym.endswith("-OTC") or "OTC" in sym:
-                return "otc"
-            if any(m in ("commodity", "commodities") for m in markets) or sym in ("XAUUSD", "XAGUSD", "USOIL", "UKOIL", "NGAS"):
-                return "commodities"
-            if any(m in ("index", "indices") for m in markets) or sym.startswith(("US100", "US500", "US30", "GER40", "UK100", "JP225")):
-                return "indices"
-            if "crypto" in markets or any(sym.startswith(p) for p in ("BTC", "ETH", "SOL", "XRP", "LTC", "DOGE", "ADA", "BNB", "AVAX", "LINK", "DOT", "TON")):
-                return "crypto"
-            if "cfd" in markets or "equities" in markets:
-                return "stocks"
-            if len(sym) == 6 and sym.isalpha():
-                return "forex"
-            return "stocks" if len(sym) <= 6 else "other"
-
-        try:
-            all_open = self.api.get_all_open_time() or {}
-            # Iterate ALL market categories returned by IQ Option (binary, turbo, digital, cfd, forex, crypto, etc.)
-            for market_key, section in all_open.items():
-                if not isinstance(section, dict):
-                    continue
-                for sym, info in section.items():
-                    clean = str(sym).strip().upper()
-                    if not clean:
-                        continue
-                    is_open = bool((info or {}).get("open", False)) if isinstance(info, dict) else False
-
-                    # Extract best payout percentage for this symbol if available
-                    payout = 82.0
-                    p_info = profits.get(clean) or profits.get(sym)
-                    if isinstance(p_info, dict):
-                        best_p = 0.0
-                        for val in p_info.values():
-                            if isinstance(val, (int, float)) and val > best_p:
-                                best_p = float(val)
-                        if best_p > 0:
-                            payout = round(best_p * 100.0 if best_p <= 1.0 else best_p, 1)
-
-                    existing = catalog.get(clean)
-                    if not existing:
-                        markets = [str(market_key)]
-                        category = classify_cat(clean, markets)
-                        popularity = 90.0 if len(markets) > 1 or category in ("otc", "crypto") else 78.0
-                        volatility = round(min(98.0, 55.0 + (payout - 70.0) * 0.9), 1) if is_open else 0.0
-                        rating = round(payout * 0.55 + popularity * 0.45, 1)
-                        score = round(volatility * 0.45 + payout * 0.35 + popularity * 0.20, 1)
-                        catalog[clean] = {
-                            "symbol": clean,
-                            "category": category,
-                            "is_open": is_open,
-                            "markets": markets,
-                            "volatility": volatility,
-                            "payout": payout,
-                            "popularity": popularity,
-                            "rating": rating,
-                            "score": score,
-                        }
-                    else:
-                        if str(market_key) not in existing["markets"]:
-                            existing["markets"].append(str(market_key))
-                        if is_open:
-                            existing["is_open"] = True
-                        if payout > existing["payout"]:
-                            existing["payout"] = payout
-                        existing["category"] = classify_cat(clean, existing["markets"])
-                        existing["popularity"] = min(98.0, 74.0 + len(existing["markets"]) * 6.0)
-                        existing["volatility"] = (
-                            round(min(98.0, 55.0 + (existing["payout"] - 70.0) * 0.9 + len(existing["markets"]) * 2.5), 1)
-                            if existing["is_open"]
-                            else 0.0
-                        )
-                        existing["rating"] = round(existing["payout"] * 0.55 + existing["popularity"] * 0.45, 1)
-                        existing["score"] = round(
-                            existing["volatility"] * 0.45 + existing["payout"] * 0.35 + existing["popularity"] * 0.20,
-                            1,
-                        )
-
-            self.open_assets_cache = catalog
-            self.open_assets_updated_at = now
-        except Exception:
-            pass
-
-        items = list(self.open_assets_cache.values())
-        items.sort(key=lambda x: (not x["is_open"], -x.get("score", 0), -x.get("volatility", 0), x["symbol"]))
-        return items
-
-    def is_asset_open(self, symbol: str) -> Optional[bool]:
-        self.refresh_open_assets(force=False)
-        entry = self.open_assets_cache.get(symbol.strip().upper())
-        if not entry:
-            return None
-        return bool(entry.get("is_open", False))
-
-    def risk_limit_hit(self) -> Optional[str]:
-        if self.stop_win > 0 and self.session_pnl >= self.stop_win:
-            return "STOP_WIN"
-        if self.stop_loss > 0 and self.session_pnl <= -abs(self.stop_loss):
-            return "STOP_LOSS"
-        return None
-
-    def refresh_balance(self) -> float:
-        if self.api and self.connected:
-            try:
-                bal = float(self.api.get_balance())
-                self.balance = round(bal, 2)
-            except Exception:
-                pass
-        return self.balance
-
-    def check_order_result_async(
-        self,
-        signal_id: str,
-        asset: str,
-        direction: str,
-        entry_price: float,
-        order_id: Optional[str],
-        market_type: str,
-        expiration: int,
-        timeframe: int,
-        trigger_candle_to: int,
-    ) -> None:
-        """Acompanha o fechamento da operação / vela padronizada, atualiza placar e envia WIN/LOSS no Telegram."""
-        try:
-            outcome = "TIE"
-            pnl: Optional[float] = None
-            exit_price: Optional[float] = None
-
-            if order_id and self.api:
-                # Verifica resultado oficial na IQ Option
-                profit: Optional[float] = None
-                if market_type == "digital":
-                    wait_deadline = time.time() + (expiration * 60) + 30
-                    while time.time() < wait_deadline and self.connected:
-                        try:
-                            checked, gain = self.api.check_win_digital_v2(int(order_id))
-                            if checked:
-                                profit = float(gain)
-                                break
-                        except Exception:
-                            try:
-                                res = self.api.check_win_digital(int(order_id), polling_time=2)
-                                if res is not None:
-                                    profit = float(res)
-                                    break
-                            except Exception:
-                                pass
-                        time.sleep(2.0)
-                else:
+        if order_id and api is not None:
+            profit: Optional[float] = None
+            if market_type == "digital":
+                deadline = time.time() + (expiration_min * 60) + 35
+                while time.time() < deadline:
+                    with state_lock:
+                        if not state["connected"] or state["session_id"] != expected_session_id:
+                            return
                     try:
-                        status_str, gain = self.api.check_win_v4(int(order_id))
-                        if status_str == "win":
-                            profit = abs(float(gain))
-                        elif status_str == "loose":
-                            profit = -abs(float(gain)) if float(gain) != 0 else -self.amount
-                        else:
-                            profit = 0.0
-                    except Exception:
-                        try:
-                            profit = float(self.api.check_win_v3(int(order_id)))
-                        except Exception:
-                            profit = None
-
-                if profit is not None:
-                    pnl = round(profit, 2)
-                    if profit > 0:
-                        outcome = "WIN"
-                    elif profit < 0:
-                        outcome = "LOSS"
-                    else:
-                        outcome = "TIE"
-            else:
-                # Modo Somente Sinal: aguarda o fechamento exato da vela de expiração (mesma duração do timeframe)
-                resolve_at = trigger_candle_to + timeframe + 2
-                wait_sec = max(10.0, resolve_at - time.time())
-                self.stop_event.wait(wait_sec)
-                if self.api and self.connected:
-                    try:
-                        latest = self.api.get_candles(asset, timeframe, 3, time.time())
-                        if latest:
-                            exit_price = float(latest[-1]["close"])
-                            outcome = evaluate_outcome(direction, entry_price, exit_price)
+                        checked, gain = api.check_win_digital_v2(int(order_id))
+                        if checked:
+                            profit = float(gain)
+                            break
                     except Exception:
                         pass
+                    time.sleep(2.0)
+            else:
+                try:
+                    status_str, gain = api.check_win_v4(int(order_id))
+                    if status_str == "win":
+                        profit = abs(float(gain))
+                    elif status_str == "loose":
+                        profit = -abs(float(gain)) if float(gain) != 0 else -abs(amount)
+                    else:
+                        profit = 0.0
+                except Exception:
+                    try:
+                        profit = float(api.check_win_v3(int(order_id)))
+                    except Exception:
+                        profit = None
 
-            with self.lock:
-                if outcome == "WIN":
-                    self.wins += 1
-                elif outcome == "LOSS":
-                    self.losses += 1
-                else:
-                    self.ties += 1
+            if profit is not None:
+                pnl = round(profit, 2)
+                outcome = "WIN" if profit > 0 else "LOSS" if profit < 0 else "TIE"
+        else:
+            wait_until = entry_candle_to + max(60, expiration_min * 60) + 2
+            wait_sec = max(5.0, wait_until - time.time())
+            time.sleep(wait_sec)
+            with state_lock:
+                if state["session_id"] != expected_session_id:
+                    return
+                buf = list(state["candles_buffer"].get(asset) or [])
+            closed_bar = None
+            target_to = entry_candle_to + max(60, expiration_min * 60)
+            for bar in buf:
+                if bar["to"] >= target_to and time.time() >= bar["to"]:
+                    closed_bar = bar
+                    break
+            if closed_bar is not None:
+                exit_price = float(closed_bar["close"])
+                outcome = evaluate_outcome(direction, entry_price, exit_price)
 
-                if pnl is not None:
-                    self.session_pnl = round(self.session_pnl + pnl, 2)
-                    self.refresh_balance()
+        new_balance: Optional[float] = None
+        if pnl is not None and api is not None:
+            try:
+                new_balance = round(float(api.get_balance()), 2)
+            except Exception:
+                new_balance = None
 
-                for sig in self.signals:
-                    if sig["id"] == signal_id:
-                        sig["result"] = outcome
-                        sig["pnl"] = pnl
-                        sig["exit_price"] = exit_price
-                        icon = "✅ WIN" if outcome == "WIN" else "❌ LOSS" if outcome == "LOSS" else "⚪ EMPATE"
-                        lines = [
-                            f"{icon} — {asset} ({direction})",
-                            f"• Entrada: {entry_price:.5f}",
-                        ]
-                        if order_id:
-                            pnl_str = f"+${pnl:.2f}" if (pnl or 0) >= 0 else f"-${abs(pnl or 0):.2f}"
-                            lines.append(f"• Ordem: {order_id} | Resultado: {pnl_str}")
-                        pnl_total = f"+${self.session_pnl:.2f}" if self.session_pnl >= 0 else f"-${abs(self.session_pnl):.2f}"
-                        lines.append(
-                            f"• Placar Sessão: {self.wins}W / {self.losses}L | P&L: {pnl_total}"
+        tg_token = ""
+        tg_chat = ""
+        stop_alert: Optional[str] = None
+        wins_now = 0
+        losses_now = 0
+        pnl_now = 0.0
+
+        with state_lock:
+            if state["session_id"] != expected_session_id:
+                return
+            if outcome == "WIN":
+                state["wins"] = int(state["wins"]) + 1
+            elif outcome == "LOSS":
+                state["losses"] = int(state["losses"]) + 1
+            else:
+                state["ties"] = int(state["ties"]) + 1
+
+            if pnl is not None:
+                state["session_pnl"] = round(float(state["session_pnl"]) + pnl, 2)
+            if new_balance is not None:
+                state["balance"] = new_balance
+
+            for sig in state["signals"]:
+                if sig.get("id") == signal_id:
+                    sig["result"] = outcome
+                    sig["pnl"] = pnl
+                    sig["exit_price"] = exit_price
+                    break
+
+            if state["auto_trade"] and state["monitoring"]:
+                hit = _check_risk_limit_locked()
+                if hit:
+                    state["monitoring"] = False
+                    state["stop_reason"] = hit
+                    state["last_error"] = hit
+                    stop_event.set()
+                    stop_alert = hit
+
+            tg_token = str(state["telegram_token"] or "")
+            tg_chat = str(state["telegram_chat_id"] or "")
+            wins_now = int(state["wins"])
+            losses_now = int(state["losses"])
+            pnl_now = float(state["session_pnl"])
+
+        if tg_token and tg_chat:
+            badge = "✅ WIN" if outcome == "WIN" else "❌ LOSS" if outcome == "LOSS" else "⚪ EMPATE"
+            msg_lines = [
+                f"<b>{badge} — {html.escape(asset)} ({html.escape(direction)})</b>",
+                f"• Entrada: <code>{entry_price:.5f}</code>",
+            ]
+            if exit_price is not None:
+                msg_lines.append(f"• Saída: <code>{exit_price:.5f}</code>")
+            if pnl is not None:
+                sign = "+" if pnl >= 0 else "-"
+                msg_lines.append(f"• Ordem #{html.escape(str(order_id))}: <b>{sign}${abs(pnl):.2f}</b>")
+            pnl_sign = "+" if pnl_now >= 0 else "-"
+            msg_lines.append(
+                f"• Placar: <b>{wins_now}W / {losses_now}L</b> | P&amp;L: <code>{pnl_sign}${abs(pnl_now):.2f}</code>"
+            )
+            send_telegram_html(tg_token, tg_chat, "\n".join(msg_lines))
+
+            if stop_alert:
+                send_telegram_html(
+                    tg_token,
+                    tg_chat,
+                    f"🛑 <b>TRAVA DE RISCO</b>\n{html.escape(stop_alert)}",
+                )
+    except Exception:
+        pass
+
+
+def _stop_current_monitor_thread(join_timeout: float = 3.0) -> None:
+    global monitor_thread
+    stop_event.set()
+    t = monitor_thread
+    if t is not None and t.is_alive() and t is not threading.current_thread():
+        t.join(timeout=join_timeout)
+    monitor_thread = None
+
+
+def monitor_loop(run_event: threading.Event, expected_session_id: str) -> None:
+    """
+    Thread daemon de monitoramento multi-ativo (até 10 ativos):
+    1. Busca `INITIAL_CANDLES = 350` velas históricas por ativo válido.
+    2. Abre `start_candles_stream(asset, tf, 30)` com pausa de `0.15s` entre ativos.
+    3. Isola falhas/mercados fechados em `asset_errors[ativo]` sem afetar os demais.
+    4. Atualiza todos os ativos abertos a cada `2s` via `get_realtime_candles(asset, tf)`.
+    """
+    with state_lock:
+        api = state["api"]
+        assets_list = list(state["assets"])
+        tf = int(state["timeframe"] or 60)
+
+    if api is None or not assets_list:
+        return
+
+    opened_streams: list[tuple[str, str]] = []  # list[(display_asset, iq_symbol)]
+    last_balance_sync = time.time()
+
+    try:
+        # 1. Inicialização de histórico (350 velas) + abertura de stream com pausa 0.15s
+        for asset_name in assets_list:
+            if run_event.is_set():
+                break
+
+            iq_symbol, known_opcode = resolve_opcode_symbol(asset_name)
+            if not known_opcode:
+                with state_lock:
+                    if state["session_id"] == expected_session_id:
+                        state["asset_errors"][asset_name] = (
+                            f"Ativo {asset_name} não encontrado na tabela de opcodes da IQ Option."
                         )
-                        sig["result_telegram_sent"] = send_telegram_message(
-                            self.telegram_token,
-                            self.telegram_chat_id,
-                            "\n".join(lines),
+                continue
+
+            try:
+                raw_candles = api.get_candles(iq_symbol, tf, INITIAL_CANDLES, time.time())
+            except Exception as exc:
+                with state_lock:
+                    if state["session_id"] == expected_session_id:
+                        state["asset_errors"][asset_name] = (
+                            f"Falha ao buscar velas de {asset_name}: {exc}"
                         )
+                continue
+
+            merged = merge_candle_buffers([], list(raw_candles or []), tf, INITIAL_CANDLES)
+            if not merged:
+                with state_lock:
+                    if state["session_id"] == expected_session_id:
+                        state["asset_errors"][asset_name] = (
+                            f"Nenhuma vela retornada para {asset_name} (mercado fechado ou indisponível)."
+                        )
+                continue
+
+            now_sec = int(time.time())
+            max_stale_lag = max(300, tf * 4)
+            is_stale_closed = (now_sec - int(merged[-1]["to"])) > max_stale_lag
+
+            with state_lock:
+                if state["session_id"] == expected_session_id:
+                    state["candles_buffer"][asset_name] = merged
+                    state["last_candle_by_asset"][asset_name] = merged[-1]
+                    if is_stale_closed:
+                        state["asset_errors"][asset_name] = (
+                            f"Mercado fechado para {asset_name} (última vela sem pregão ativo)."
+                        )
+                    else:
+                        state["asset_errors"].pop(asset_name, None)
+
+            if is_stale_closed:
+                continue
+
+            try:
+                api.start_candles_stream(iq_symbol, tf, 30)
+                opened_streams.append((asset_name, iq_symbol))
+            except Exception as exc:
+                with state_lock:
+                    if state["session_id"] == expected_session_id:
+                        state["asset_errors"][asset_name] = (
+                            f"Falha ao iniciar stream de {asset_name}: {exc}"
+                        )
+                continue
+
+            if run_event.wait(STREAM_INIT_DELAY_SEC):
+                break
+
+        # 2. Loop contínuo a cada 2.0s lendo `get_realtime_candles`
+        while not run_event.is_set():
+            cycle_start = time.time()
+
+            with state_lock:
+                if (
+                    not state["connected"]
+                    or not state["monitoring"]
+                    or state["api"] is None
+                    or state["session_id"] != expected_session_id
+                ):
+                    break
+                strategy_name = str(state["strategy"] or "score_pro_v5")
+                auto_trade = bool(state["auto_trade"])
+                market_type = str(state["market_type"] or "binary")
+                amount = float(state["amount"] or 2.0)
+                expiration_min = int(state["expiration"] or 1)
+                account_mode = str(state["mode"] or "PRACTICE")
+                tg_token = str(state["telegram_token"] or "")
+                tg_chat = str(state["telegram_chat_id"] or "")
+
+            for asset_name, iq_symbol in opened_streams:
+                if run_event.is_set():
+                    break
+
+                try:
+                    rt_raw = api.get_realtime_candles(iq_symbol, tf)
+                    rt_items = list(rt_raw.values()) if isinstance(rt_raw, dict) else []
+                except Exception as exc:
+                    with state_lock:
+                        if state["session_id"] == expected_session_id:
+                            state["asset_errors"][asset_name] = (
+                                f"Erro de leitura em tempo real ({asset_name}): {exc}"
+                            )
+                    continue
+
+                if not rt_items:
+                    continue
+
+                with state_lock:
+                    if state["session_id"] != expected_session_id:
                         break
+                    prev_buf = list(state["candles_buffer"].get(asset_name) or [])
+                    updated_buf = merge_candle_buffers(prev_buf, rt_items, tf, INITIAL_CANDLES)
+                    if updated_buf:
+                        state["candles_buffer"][asset_name] = updated_buf
+                        state["last_candle_by_asset"][asset_name] = updated_buf[-1]
+                        state["asset_errors"].pop(asset_name, None)
+                    last_sig_to = int(state["last_signal_bar"].get(asset_name) or 0)
 
-                # Checagem automática de Stop Win / Stop Loss
-                if self.auto_trade and self.monitoring:
-                    limit_hit = self.risk_limit_hit()
-                    if limit_hit:
-                        self.monitoring = False
-                        self.stop_event.set()
-                        if limit_hit == "STOP_WIN":
-                            self.stop_reason = (
-                                f"Stop Win diário atingido (+${self.session_pnl:.2f} >= ${self.stop_win:.2f}). "
-                                "Robô pausado automaticamente."
+                if not updated_buf:
+                    continue
+
+                last_bar = updated_buf[-1]
+                bar_to = int(last_bar["to"])
+                seconds_left = bar_to - int(time.time())
+
+                if 0 < seconds_left <= PRE_CLOSE_TRIGGER_SEC and bar_to > last_sig_to:
+                    if strategy_name == "consecutive_3":
+                        direction = evaluate_consecutive_3(updated_buf, 3)
+                        strat_label = "Velas Consecutivas (3x)"
+                    else:
+                        direction = evaluate_score_pro_v5(updated_buf)
+                        strat_label = "Score Pro V5"
+
+                    if direction in ("CALL", "PUT"):
+                        with state_lock:
+                            if state["session_id"] != expected_session_id or not state["monitoring"]:
+                                break
+                            if int(state["last_signal_bar"].get(asset_name) or 0) >= bar_to:
+                                continue
+                            state["last_signal_bar"][asset_name] = bar_to
+                            risk_hit = _check_risk_limit_locked() if auto_trade else None
+
+                        if risk_hit:
+                            with state_lock:
+                                state["monitoring"] = False
+                                state["stop_reason"] = risk_hit
+                                state["last_error"] = risk_hit
+                            run_event.set()
+                            break
+
+                        order_id: Optional[str] = None
+                        order_executed = False
+                        if auto_trade:
+                            with iq_action_lock:
+                                try:
+                                    if market_type == "digital":
+                                        if hasattr(api, "buy_digital_spot_v2"):
+                                            ok_buy, oid = api.buy_digital_spot_v2(
+                                                iq_symbol,
+                                                amount,
+                                                direction.upper(),
+                                                expiration_min,
+                                            )
+                                        else:
+                                            ok_buy, oid = api.buy_digital_spot(
+                                                iq_symbol,
+                                                amount,
+                                                direction.lower(),
+                                                expiration_min,
+                                            )
+                                    else:
+                                        ok_buy, oid = api.buy(
+                                            amount,
+                                            iq_symbol,
+                                            direction.lower(),
+                                            expiration_min,
+                                        )
+                                    if ok_buy and oid is not None:
+                                        order_id = str(oid)
+                                        order_executed = True
+                                except Exception as buy_exc:
+                                    with state_lock:
+                                        state["last_error"] = (
+                                            f"Falha ao executar ordem em {asset_name}: {buy_exc}"
+                                        )
+
+                        tg_sent = False
+                        if tg_token and tg_chat:
+                            emoji = "🟢" if direction == "CALL" else "🔴"
+                            order_line = (
+                                f"Ordem #{html.escape(str(order_id))} ({market_type.upper()} ${amount:.2f})"
+                                if order_executed and order_id
+                                else "Somente Sinal"
                             )
-                        else:
-                            self.stop_reason = (
-                                f"Stop Loss diário atingido (-${abs(self.session_pnl):.2f} <= -${self.stop_loss:.2f}). "
-                                "Robô pausado automaticamente."
+                            html_msg = (
+                                f"<b>{emoji} SINAL {direction} — {html.escape(asset_name)}</b>\n"
+                                f"• Timeframe: <code>M{max(1, tf // 60)} ({tf}s)</code> | Exp: <code>{expiration_min}m</code>\n"
+                                f"• Preço: <code>{float(last_bar['close']):.5f}</code>\n"
+                                f"• Estratégia: {html.escape(strat_label)}\n"
+                                f"• Conta: <b>{html.escape(account_mode)}</b> | {order_line}"
                             )
-                        send_telegram_message(
-                            self.telegram_token,
-                            self.telegram_chat_id,
-                            f"🛑 ALERTA DE RISCO — {self.stop_reason}",
-                        )
+                            tg_sent, _ = send_telegram_html(tg_token, tg_chat, html_msg)
+
+                        sig_id = str(uuid.uuid4())
+                        sig_entry = {
+                            "id": sig_id,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "asset": asset_name,
+                            "timeframe": tf,
+                            "direction": direction,
+                            "price": float(last_bar["close"]),
+                            "telegram_sent": tg_sent,
+                            "order_id": order_id,
+                            "order_executed": order_executed,
+                            "result": "PENDING",
+                            "source": strat_label,
+                            "account_mode": account_mode,
+                            "expiration": expiration_min,
+                        }
+
+                        with state_lock:
+                            if state["session_id"] == expected_session_id:
+                                state["signals"].insert(0, sig_entry)
+                                state["signals"] = state["signals"][:MAX_SIGNALS]
+
+                        threading.Thread(
+                            target=_resolve_signal_outcome_daemon,
+                            args=(
+                                expected_session_id,
+                                sig_id,
+                                asset_name,
+                                direction,
+                                float(last_bar["close"]),
+                                order_id,
+                                market_type,
+                                amount,
+                                expiration_min,
+                                tf,
+                                bar_to,
+                            ),
+                            daemon=True,
+                        ).start()
+
+            # Sincronização periódica de saldo em background (sem bloquear rotas GET)
+            if (time.time() - last_balance_sync) >= BALANCE_SYNC_INTERVAL_SEC:
+                last_balance_sync = time.time()
+                try:
+                    latest_bal = round(float(api.get_balance()), 2)
+                    with state_lock:
+                        if state["session_id"] == expected_session_id and state["connected"]:
+                            state["balance"] = latest_bal
+                except Exception:
+                    pass
+
+            elapsed = time.time() - cycle_start
+            run_event.wait(max(0.1, MONITOR_INTERVAL_SEC - elapsed))
+    finally:
+        for _, iq_symbol in opened_streams:
+            try:
+                api.stop_candles_stream(iq_symbol, tf)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Helpers de Parsing de Payload JSON
+# ---------------------------------------------------------------------------
+def _json_body() -> dict[str, Any]:
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _extract_monitor_assets(body: dict[str, Any]) -> list[str]:
+    raw_candidates: Any = None
+    for alias in ("assets", "active_assets", "monitored_assets", "monitors", "pairs"):
+        val = body.get(alias)
+        if isinstance(val, list) and len(val) > 0:
+            raw_candidates = val
+            break
+
+    extracted: list[str] = []
+    seen: set[str] = set()
+
+    if isinstance(raw_candidates, list):
+        for item in raw_candidates:
+            if isinstance(item, str):
+                clean = item.strip().upper()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    extracted.append(clean)
+            elif isinstance(item, dict):
+                if item.get("enabled") is False:
+                    continue
+                sym = str(item.get("asset") or item.get("symbol") or "").strip().upper()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    extracted.append(sym)
+            if len(extracted) >= MAX_ASSETS:
+                break
+
+    if not extracted:
+        single = str(
+            body.get("focused_asset") or body.get("focus_asset") or body.get("asset") or ""
+        ).strip().upper()
+        if single:
+            extracted.append(single)
+
+    return extracted[:MAX_ASSETS]
+
+
+# ---------------------------------------------------------------------------
+# Rotas HTTP (Contrato Completo 1..14)
+# ---------------------------------------------------------------------------
+@app.route("/", methods=["GET"])
+@app.route("/health", methods=["GET"])
+def health_check() -> Response:
+    return jsonify(
+        {
+            "ok": True,
+            "service": SERVICE_NAME,
+            "max_assets": MAX_ASSETS,
+        }
+    )
+
+
+@app.route("/api/connect", methods=["POST"])
+def api_connect() -> tuple[Response, int] | Response:
+    if IQ_Option is None:
+        return (
+            jsonify(
+                {
+                    "connected": False,
+                    "message": "Biblioteca iqoptionapi==7.1.1 não instalada no ambiente Python.",
+                }
+            ),
+            500,
+        )
+
+    body = _json_body()
+    email = str(body.get("email") or "").strip()
+    password = str(body.get("password") or "")
+    two_fa_code = str(body.get("two_fa_code") or "").strip()
+    tg_token = str(body.get("telegram_token") or body.get("bot_token") or "").strip()
+    tg_chat_id = str(body.get("telegram_chat_id") or body.get("chat_id") or "").strip()
+
+    if not email or not password:
+        return (
+            jsonify(
+                {
+                    "connected": False,
+                    "message": "Informe o e-mail e a senha da IQ Option.",
+                }
+            ),
+            400,
+        )
+
+    _stop_current_monitor_thread()
+
+    with state_lock:
+        pending_api = state.get("pending_2fa_api")
+
+    with iq_action_lock:
+        try:
+            if two_fa_code and pending_api is not None and hasattr(pending_api, "connect_2fa"):
+                api = pending_api
+                check, reason = api.connect_2fa(two_fa_code)
+            else:
+                api = IQ_Option(email, password)
+                if hasattr(api, "set_max_reconnect"):
+                    api.set_max_reconnect(5)
+                if two_fa_code:
+                    try:
+                        check, reason = api.connect(two_fa_code)
+                    except TypeError:
+                        check, reason = api.connect()
+                        if (
+                            not check
+                            and "2fa" in str(reason or "").lower()
+                            and hasattr(api, "connect_2fa")
+                        ):
+                            check, reason = api.connect_2fa(two_fa_code)
+                else:
+                    check, reason = api.connect()
+        except Exception as exc:
+            return (
+                jsonify(
+                    {
+                        "connected": False,
+                        "message": f"Erro ao conectar na IQ Option: {exc}",
+                    }
+                ),
+                502,
+            )
+
+        if not check:
+            reason_str = str(reason or "Falha de autenticação na IQ Option.")
+            if "2fa" in reason_str.lower() or "sms" in reason_str.lower():
+                with state_lock:
+                    state["pending_2fa_api"] = api
+                    state["connected"] = False
+                    if tg_token:
+                        state["telegram_token"] = tg_token
+                    if tg_chat_id:
+                        state["telegram_chat_id"] = tg_chat_id
+                return jsonify(
+                    {
+                        "connected": False,
+                        "requires_2fa": True,
+                        "message": "Codigo 2FA enviado por SMS.",
+                    }
+                )
+
+            with state_lock:
+                state["pending_2fa_api"] = None
+                state["connected"] = False
+                state["api"] = None
+            return jsonify({"connected": False, "message": reason_str}), 401
+
+        # Regra de segurança: iniciar SEMPRE na conta PRACTICE
+        api.change_balance("PRACTICE")
+        try:
+            balance_val = round(float(api.get_balance()), 2)
+        except Exception:
+            balance_val = 0.0
+
+    initial_opcodes = read_actives_opcodes()
+    new_session_id = str(uuid.uuid4())
+
+    with state_lock:
+        state["session_id"] = new_session_id
+        state["api"] = api
+        state["pending_2fa_api"] = None
+        state["connected"] = True
+        state["monitoring"] = False
+        state["mode"] = "PRACTICE"
+        state["balance"] = balance_val
+        state["session_pnl"] = 0.0
+        state["wins"] = 0
+        state["losses"] = 0
+        state["ties"] = 0
+        state["stop_reason"] = ""
+        state["last_error"] = ""
+        state["asset_errors"] = {}
+        state["candles_buffer"] = {}
+        state["last_candle_by_asset"] = {}
+        state["last_signal_bar"] = {}
+        state["available_assets"] = initial_opcodes
+        if tg_token:
+            state["telegram_token"] = tg_token
+        if tg_chat_id:
+            state["telegram_chat_id"] = tg_chat_id
+
+    # Atualização completa de opcodes (~15-20s) em background sem travar o login
+    threading.Thread(
+        target=_update_actives_opcode_daemon,
+        args=(api, new_session_id),
+        daemon=True,
+    ).start()
+
+    return jsonify(
+        {
+            "connected": True,
+            "mode": "PRACTICE",
+            "balance": balance_val,
+            "message": "Conectado em PRACTICE.",
+        }
+    )
+
+
+@app.route("/api/disconnect", methods=["POST"])
+def api_disconnect() -> Response:
+    _stop_current_monitor_thread()
+
+    with state_lock:
+        old_api = state["api"]
+        state["session_id"] = ""
+        state["api"] = None
+        state["pending_2fa_api"] = None
+        state["connected"] = False
+        state["monitoring"] = False
+        state["mode"] = "PRACTICE"
+        state["assets"] = []
+        state["candles_buffer"] = {}
+        state["last_candle_by_asset"] = {}
+        state["asset_errors"] = {}
+        state["last_signal_bar"] = {}
+        state["last_error"] = ""
+
+    if old_api is not None:
+        try:
+            if hasattr(old_api, "close"):
+                old_api.close()
         except Exception:
             pass
 
-    def monitor_loop(self) -> None:
-        """Loop de leitura a cada 1 segundo com disparo 10s antes do fechamento da vela."""
-        while not self.stop_event.is_set():
-            loop_start = time.time()
-            with self.lock:
-                if not self.connected or not self.monitoring or not self.api:
-                    break
-                slots_snapshot = list(self.slots)
-
-            now_sec = int(time.time())
-            for slot in slots_snapshot:
-                if self.stop_event.is_set():
-                    break
-                try:
-                    tf = int(slot["timeframe"])
-                    catalog_open = self.is_asset_open(slot["asset"])
-                    if catalog_open is False:
-                        with self.lock:
-                            slot["market_open"] = False
-                            slot["market_status"] = "CLOSED"
-                            slot["seconds_to_close"] = None
-                            slot["error"] = (
-                                "Mercado fechado na IQ Option no momento — gráfico pausado e nenhum sinal ou ordem será disparado até a abertura."
-                            )
-                        continue
-
-                    count_fetch = (
-                        310
-                        if slot["strategy"] == "quadcode_script"
-                        else 140
-                        if slot["strategy"] == "sma100_macd_rsi"
-                        else 60
-                    )
-                    raw_candles = self.api.get_candles(
-                        slot["asset"], tf, count_fetch, time.time()
-                    )
-                    if not raw_candles:
-                        continue
-                    candles = [normalize_candle(c) for c in raw_candles]
-                    last_candle = candles[-1]
-                    max_lag = max(120, tf * 2)
-                    is_fresh = (now_sec - int(last_candle["to"])) <= max_lag
-
-                    if not is_fresh:
-                        with self.lock:
-                            slot["candles"] = candles[-310:]
-                            slot["last_candle"] = last_candle
-                            slot["candle_count"] = len(candles)
-                            slot["market_open"] = False
-                            slot["market_status"] = "CLOSED"
-                            slot["seconds_to_close"] = None
-                            slot["error"] = (
-                                "Mercado fechado na IQ Option no momento — gráfico pausado e nenhum sinal ou ordem será disparado até a abertura."
-                            )
-                        continue
-
-                    _, aligned_to, seconds_left = get_standard_candle_bounds(now_sec, tf)
-                    # Alinha o timestamp de fechamento da vela atual ao limite padronizado do timeframe
-                    candle_to = int(last_candle["to"]) if abs(int(last_candle["to"]) - aligned_to) <= tf else aligned_to
-                    slot_expiration = get_expiration_minutes_for_timeframe(tf)
-
-                    with self.lock:
-                        slot["candles"] = candles[-310:]
-                        slot["last_candle"] = last_candle
-                        slot["candle_count"] = len(candles)
-                        slot["market_open"] = True
-                        slot["market_status"] = "OPEN"
-                        slot["seconds_to_close"] = seconds_left
-                        slot["error"] = None
-
-                    # Disparo 10 segundos antes do fechamento da vela padronizada (uma única vez por vela)
-                    if 0 < seconds_left <= PRE_CLOSE_TRIGGER_SECONDS and candle_to > slot["last_signal_to"]:
-                        direction: Optional[str] = None
-                        source_label = "Estratégia"
-
-                        if slot["strategy"] == "sma100_macd_rsi":
-                            source_label = "SMA 100 + MACD + RSI"
-                            direction = evaluate_sma100_macd_rsi(candles)
-                        elif slot["strategy"] == "consecutive_candles":
-                            n_candles = int(slot.get("params", {}).get("consecutive_candles", 3))
-                            source_label = f"Velas ({n_candles}x)"
-                            direction = evaluate_consecutive_candles(candles, n_candles)
-
-                        if direction:
-                            with self.lock:
-                                slot["last_signal_to"] = candle_to
-                                slot["last_signal"] = direction
-
-                                # Trava estrita: nunca abre ordem se auto_trade=False ou Stop atingido
-                                # Expiração sempre sincronizada 1:1 com a duração da vela (M1=1m, M5=5m, M15=15m)
-                                order_id: Optional[str] = None
-                                order_executed = False
-                                if self.auto_trade and not self.risk_limit_hit():
-                                    try:
-                                        if self.market_type == "digital":
-                                            ok, oid = self.api.buy_digital_spot_v2(
-                                                slot["asset"],
-                                                self.amount,
-                                                direction.upper(),
-                                                slot_expiration,
-                                            )
-                                        else:
-                                            ok, oid = self.api.buy(
-                                                self.amount,
-                                                slot["asset"],
-                                                direction.lower(),
-                                                slot_expiration,
-                                            )
-                                        if ok and oid:
-                                            order_id = str(oid)
-                                            order_executed = True
-                                    except Exception:
-                                        order_id = None
-                                        order_executed = False
-
-                                signal_id = str(uuid.uuid4())
-                                now_iso = datetime.now(timezone.utc).isoformat()
-                                emoji = "🟢" if direction == "CALL" else "🔴"
-                                order_note = (
-                                    f"ORDEM {order_id} ({self.market_type.upper()}, ${self.amount:.2f}, {slot_expiration}m)"
-                                    if order_executed and order_id
-                                    else f"Somente Sinal (Exp. {slot_expiration}m)"
-                                )
-                                tg_text = (
-                                    f"{emoji} SINAL {direction} — {slot['asset']}\n"
-                                    f"• Timeframe: M{tf // 60} ({tf}s) | Expiração: {slot_expiration} min\n"
-                                    f"• Preço: {last_candle['close']:.5f}\n"
-                                    f"• Disparo: {seconds_left}s antes do fechamento\n"
-                                    f"• Estratégia: {source_label}\n"
-                                    f"• Conta: {self.account_mode} | {order_note}"
-                                )
-                                tg_sent, tg_err, _ = send_telegram_detailed(
-                                    self.telegram_token,
-                                    self.telegram_chat_id,
-                                    tg_text,
-                                )
-
-                                signal_item = {
-                                    "id": signal_id,
-                                    "timestamp": now_iso,
-                                    "asset": slot["asset"],
-                                    "timeframe": tf,
-                                    "direction": direction,
-                                    "price": last_candle["close"],
-                                    "telegram_sent": tg_sent,
-                                    "telegram_error": tg_err,
-                                    "source": source_label,
-                                    "order_id": order_id,
-                                    "order_executed": order_executed,
-                                    "result": "PENDING",
-                                    "pnl": None,
-                                    "result_telegram_sent": False,
-                                    "trigger_seconds_left": seconds_left,
-                                    "account_mode": self.account_mode,
-                                    "market_type": self.market_type if order_executed else None,
-                                    "expiration": slot_expiration,
-                                }
-                                self.signals.insert(0, signal_item)
-                                self.signals = self.signals[:150]
-
-                            # Thread dedicada para checar WIN/LOSS e enviar resultado ao Telegram
-                            checker = threading.Thread(
-                                target=self.check_order_result_async,
-                                args=(
-                                    signal_id,
-                                    slot["asset"],
-                                    direction,
-                                    last_candle["close"],
-                                    order_id,
-                                    self.market_type,
-                                    slot_expiration,
-                                    tf,
-                                    candle_to,
-                                ),
-                                daemon=True,
-                            )
-                            checker.start()
-                except Exception as exc:
-                    with self.lock:
-                        slot["error"] = str(exc)
-
-            elapsed = time.time() - loop_start
-            sleep_for = max(0.05, POLL_INTERVAL_SECONDS - elapsed)
-            self.stop_event.wait(sleep_for)
+    return jsonify({"connected": False, "message": "Desconectado."})
 
 
-state = BotState()
+@app.route("/api/assets", methods=["GET"])
+def api_assets() -> Response:
+    with state_lock:
+        assets_snapshot = list(state["available_assets"])
+    if not assets_snapshot:
+        assets_snapshot = read_actives_opcodes()
+    return jsonify({"assets": sorted(set(assets_snapshot))})
 
 
-# ---------------------------------------------------------------------------
-# Endpoints REST
-# ---------------------------------------------------------------------------
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    return {
-        "ok": True,
-        "status": "healthy",
-        "default_account_mode": "PRACTICE",
-        "poll_interval_ms": int(POLL_INTERVAL_SECONDS * 1000),
-        "pre_close_trigger_seconds": PRE_CLOSE_TRIGGER_SECONDS,
-        "max_monitors": MAX_MONITOR_SLOTS,
-    }
+@app.route("/api/account/balance", methods=["GET"])
+def api_account_balance() -> Response:
+    with state_lock:
+        payload = {
+            "mode": state["mode"],
+            "balance": round(float(state["balance"]), 2),
+            "session_pnl": round(float(state["session_pnl"]), 2),
+            "wins": int(state["wins"]),
+            "losses": int(state["losses"]),
+        }
+    return jsonify(payload)
 
 
-@app.post("/api/connect")
-def connect_iq(req: ConnectRequest) -> dict[str, Any]:
-    if IQ_Option is None:
-        raise HTTPException(
-            status_code=500,
-            detail="Biblioteca iqoptionapi não instalada. Instale com: pip install git+https://github.com/iqoptionapi/iqoptionapi.git",
+@app.route("/api/account/mode", methods=["POST"])
+def api_account_mode() -> tuple[Response, int] | Response:
+    body = _json_body()
+    mode = str(body.get("mode") or "").strip().upper()
+    if mode not in ("PRACTICE", "REAL"):
+        return jsonify({"ok": False, "message": "Modo inválido. Use PRACTICE ou REAL."}), 400
+
+    with state_lock:
+        api = state["api"]
+        is_connected = bool(state["connected"])
+
+    if not is_connected or api is None:
+        return jsonify({"ok": False, "message": "Conecte-se à IQ Option primeiro."}), 401
+
+    with iq_action_lock:
+        try:
+            api.change_balance(mode)
+            bal = round(float(api.get_balance()), 2)
+        except Exception as exc:
+            return jsonify({"ok": False, "message": f"Falha ao trocar conta: {exc}"}), 502
+
+    with state_lock:
+        state["mode"] = mode
+        state["balance"] = bal
+        state["stop_reason"] = ""
+        state["last_error"] = ""
+
+    return jsonify({"ok": True, "mode": mode, "balance": bal})
+
+
+@app.route("/api/monitor/start", methods=["POST"])
+def api_monitor_start() -> tuple[Response, int] | Response:
+    global monitor_thread
+
+    with state_lock:
+        is_connected = bool(state["connected"] and state["api"] is not None)
+        session_id = str(state["session_id"])
+
+    if not is_connected:
+        return (
+            jsonify({"ok": False, "message": "Conecte-se à IQ Option antes de monitorar."}),
+            401,
         )
 
-    with state.lock:
-        state.telegram_token = req.telegram_token.strip()
-        state.telegram_chat_id = req.telegram_chat_id.strip()
+    body = _json_body()
+    active_assets = _extract_monitor_assets(body)
+    if not active_assets:
+        return (
+            jsonify({"ok": False, "message": "Informe pelo menos 1 ativo para monitorar."}),
+            400,
+        )
 
-        api = IQ_Option(req.email.strip(), req.password)
-        check, reason = api.connect(req.two_fa_code) if req.two_fa_code else api.connect()
+    requested_focus = str(
+        body.get("focused_asset") or body.get("focus_asset") or body.get("asset") or ""
+    ).strip().upper()
+    focused_asset = (
+        requested_focus if requested_focus in active_assets else active_assets[0]
+    )
 
-        if not check:
-            state.connected = False
-            state.api = None
-            reason_str = str(reason or "Credenciais recusadas pela IQ Option. Verifique e-mail e senha.")
-            if "2fa" in reason_str.lower() or "verify" in reason_str.lower():
-                return {
-                    "connected": False,
-                    "requires_2fa": True,
-                    "message": "A IQ Option solicitou código 2FA. Informe o código e tente novamente.",
-                }
-            raise HTTPException(status_code=401, detail=reason_str)
+    timeframe = max(60, _safe_int(body.get("timeframe"), 60))
+    raw_strategy = str(body.get("strategy") or "score_pro_v5").strip().lower()
+    strategy = (
+        "consecutive_3"
+        if raw_strategy in ("consecutive_3", "consecutive_candles")
+        else "score_pro_v5"
+    )
+    auto_trade = bool(body.get("auto_trade", False))
+    raw_market = str(body.get("market_type") or "binary").strip().lower()
+    market_type = "digital" if raw_market == "digital" else "binary"
+    amount = max(1.0, round(_safe_float(body.get("amount"), 2.0), 2))
+    expiration = max(1, _safe_int(body.get("expiration"), max(1, timeframe // 60)))
+    stop_win = max(0.0, round(_safe_float(body.get("stop_win"), 0.0), 2))
+    stop_loss = max(0.0, round(_safe_float(body.get("stop_loss"), 0.0), 2))
+    tg_token = str(body.get("telegram_token") or body.get("bot_token") or "").strip()
+    tg_chat_id = str(body.get("telegram_chat_id") or body.get("chat_id") or "").strip()
 
-        # REGRA DE SEGURANÇA: SEMPRE inicializar em conta PRACTICE
-        api.change_balance("PRACTICE")
-        state.api = api
-        state.connected = True
-        state.account_mode = "PRACTICE"
-        state.stop_reason = None
-        bal = state.refresh_balance()
-        state.refresh_open_assets(force=True)
+    _stop_current_monitor_thread()
 
-        return {
-            "connected": True,
-            "requires_2fa": False,
-            "mode": "PRACTICE",
-            "balance": bal,
-            "message": f"Conectado à IQ Option. Conta PRACTICE iniciada (Saldo: ${bal:,.2f}).",
+    run_event = threading.Event()
+    global stop_event
+    stop_event = run_event
+
+    with state_lock:
+        # Preserva velas já carregadas de ativos que permaneceram na lista caso timeframe seja igual
+        same_tf = int(state["timeframe"] or 60) == timeframe
+        prev_buffers = dict(state["candles_buffer"]) if same_tf else {}
+        prev_last = dict(state["last_candle_by_asset"]) if same_tf else {}
+
+        state["assets"] = active_assets
+        state["focused_asset"] = focused_asset
+        state["timeframe"] = timeframe
+        state["strategy"] = strategy
+        state["auto_trade"] = auto_trade
+        state["market_type"] = market_type
+        state["amount"] = amount
+        state["expiration"] = expiration
+        state["stop_win"] = stop_win
+        state["stop_loss"] = stop_loss
+        state["stop_reason"] = ""
+        state["last_error"] = ""
+        state["asset_errors"] = {}
+        state["last_signal_bar"] = {}
+        state["candles_buffer"] = {
+            a: prev_buffers[a] for a in active_assets if a in prev_buffers
         }
-
-
-@app.get("/api/assets")
-def get_available_assets(refresh: bool = False) -> dict[str, Any]:
-    with state.lock:
-        if not state.connected or not state.api:
-            raise HTTPException(status_code=401, detail="Conecte-se à IQ Option para listar os ativos abertos.")
-        assets = state.refresh_open_assets(force=refresh)
-        top10 = [a for a in assets if a.get("is_open")][:MAX_MONITOR_SLOTS]
-        open_count = sum(1 for a in assets if a.get("is_open"))
-        return {
-            "ok": True,
-            "assets": assets,
-            "top10": top10,
-            "total_count": len(assets),
-            "open_count": open_count,
+        state["last_candle_by_asset"] = {
+            a: prev_last[a] for a in active_assets if a in prev_last
         }
+        if tg_token:
+            state["telegram_token"] = tg_token
+        if tg_chat_id:
+            state["telegram_chat_id"] = tg_chat_id
+        state["monitoring"] = True
 
+    monitor_thread = threading.Thread(
+        target=monitor_loop,
+        args=(run_event, session_id),
+        daemon=True,
+    )
+    monitor_thread.start()
 
-@app.post("/api/disconnect")
-def disconnect_iq() -> dict[str, Any]:
-    with state.lock:
-        state.monitoring = False
-        state.stop_event.set()
-        state.connected = False
-        state.api = None
-        return {"ok": True, "connected": False, "message": "Desconectado com segurança."}
-
-
-@app.post("/api/account/mode")
-def set_account_mode(req: AccountModeRequest) -> dict[str, Any]:
-    with state.lock:
-        if not state.connected or not state.api:
-            raise HTTPException(status_code=401, detail="Conecte-se à IQ Option primeiro.")
-
-        state.api.change_balance(req.mode)
-        state.account_mode = req.mode
-        state.stop_reason = None
-        bal = state.refresh_balance()
-        return {
+    return jsonify(
+        {
             "ok": True,
-            "mode": state.account_mode,
-            "balance": bal,
+            "asset": focused_asset,
+            "assets": active_assets,
             "message": (
-                "Conta REAL ativada — atenção: operações em Auto-Trade usam dinheiro real."
-                if req.mode == "REAL"
-                else "Conta PRACTICE (Treinamento) ativada."
+                f"Monitoramento iniciado em {len(active_assets)} ativo(s): "
+                f"{', '.join(active_assets)}"
             ),
         }
-
-
-@app.get("/api/account/balance")
-def get_account_balance() -> dict[str, Any]:
-    with state.lock:
-        bal = state.refresh_balance() if state.connected else state.balance
-        return {
-            "mode": state.account_mode,
-            "balance": bal,
-            "session_pnl": round(state.session_pnl, 2),
-            "wins": state.wins,
-            "losses": state.losses,
-            "ties": state.ties,
-            "stop_reason": state.stop_reason,
-        }
-
-
-@app.get("/api/status")
-def get_status() -> dict[str, Any]:
-    with state.lock:
-        bal = state.refresh_balance() if state.connected else state.balance
-        primary = state.slots[0] if state.slots else None
-        monitors = [
-            {
-                "id": s["id"],
-                "asset": s["asset"],
-                "timeframe": s["timeframe"],
-                "strategy": s["strategy"],
-                "monitoring": state.monitoring and bool(s.get("market_open", True)),
-                "market_open": s.get("market_open", True),
-                "market_status": s.get("market_status", "UNKNOWN"),
-                "candle_count": s.get("candle_count", 0),
-                "last_candle": s.get("last_candle"),
-                "candles": s.get("candles", []),
-                "last_signal": s.get("last_signal"),
-                "seconds_to_close": s.get("seconds_to_close") if s.get("market_open", True) else None,
-                "error": s.get("error"),
-            }
-            for s in state.slots
-        ]
-        return {
-            "connected": state.connected,
-            "monitoring": state.monitoring,
-            "asset": primary["asset"] if primary else "",
-            "timeframe": primary["timeframe"] if primary else 60,
-            "last_candle": primary.get("last_candle") if primary else None,
-            "candles": primary.get("candles", []) if primary else [],
-            "monitors": monitors,
-            "account_mode": state.account_mode,
-            "balance": bal,
-            "session_pnl": round(state.session_pnl, 2),
-            "wins": state.wins,
-            "losses": state.losses,
-            "ties": state.ties,
-            "auto_trade": state.auto_trade,
-            "stop_reason": state.stop_reason,
-            "seconds_to_close": primary.get("seconds_to_close") if primary and primary.get("market_open", True) else None,
-        }
-
-
-@app.post("/api/monitor/start")
-def start_monitor(req: MonitorStartRequest) -> dict[str, Any]:
-    with state.lock:
-        if not state.connected or not state.api:
-            raise HTTPException(status_code=401, detail="Conecte-se à IQ Option antes de monitorar.")
-        if req.amount <= 0:
-            raise HTTPException(status_code=400, detail="Valor da entrada deve ser maior que zero.")
-        if req.expiration not in (1, 5, 15):
-            raise HTTPException(status_code=400, detail="Expiração deve ser 1, 5 ou 15 minutos.")
-        if req.stop_win <= 0 or req.stop_loss <= 0:
-            raise HTTPException(status_code=400, detail="Stop Win e Stop Loss devem ser positivos.")
-
-        state.stop_event.set()
-        if state.worker_thread and state.worker_thread.is_alive():
-            state.worker_thread.join(timeout=2.0)
-
-        incoming = req.monitors[:MAX_MONITOR_SLOTS] if req.monitors else (
-            [
-                MonitorSlotPayload(
-                    id="slot-1",
-                    asset=req.asset,
-                    timeframe=req.timeframe,
-                    strategy=req.strategy,
-                    params=req.params,
-                )
-            ]
-            if req.asset.strip()
-            else []
-        )
-        if not incoming:
-            raise HTTPException(status_code=400, detail="Adicione pelo menos 1 ativo para monitorar.")
-
-        state.auto_trade = bool(req.auto_trade)
-        state.market_type = req.market_type
-        state.amount = round(float(req.amount), 2)
-        state.expiration = get_expiration_minutes_for_timeframe(int(incoming[0].timeframe))
-        state.stop_win = round(float(req.stop_win), 2)
-        state.stop_loss = round(float(req.stop_loss), 2)
-        state.stop_reason = None
-        if req.telegram_token and req.telegram_token.strip():
-            state.telegram_token = req.telegram_token.strip()
-        if req.telegram_chat_id and req.telegram_chat_id.strip():
-            state.telegram_chat_id = req.telegram_chat_id.strip()
-
-        state.slots = [
-            {
-                "id": item.id,
-                "asset": item.asset.strip().upper(),
-                "timeframe": int(item.timeframe),
-                "strategy": item.strategy,
-                "params": dict(item.params),
-                "candles": [],
-                "last_candle": None,
-                "candle_count": 0,
-                "last_signal_to": 0,
-                "last_signal": None,
-                "market_open": True,
-                "market_status": "UNKNOWN",
-                "seconds_to_close": None,
-                "error": None,
-            }
-            for item in incoming
-        ]
-
-        state.stop_event = threading.Event()
-        state.monitoring = True
-        state.worker_thread = threading.Thread(target=state.monitor_loop, daemon=True)
-        state.worker_thread.start()
-
-        mode_label = (
-            f"Sinais + Auto-Trade ({state.account_mode}, {state.market_type}, ${state.amount:.2f}, {state.expiration}m)"
-            if state.auto_trade
-            else f"Apenas Sinais ({state.account_mode})"
-        )
-        return {
-            "ok": True,
-            "monitoring": True,
-            "active_count": len(state.slots),
-            "auto_trade": state.auto_trade,
-            "message": f"Monitoramento 1s iniciado em {len(state.slots)} ativo(s) — {mode_label}.",
-        }
-
-
-@app.post("/api/monitor/stop")
-def stop_monitor() -> dict[str, Any]:
-    with state.lock:
-        state.monitoring = False
-        state.stop_event.set()
-        return {"ok": True, "monitoring": False, "active_count": 0, "message": "Monitoramento pausado."}
-
-
-@app.post("/api/telegram/test")
-def test_telegram(req: TelegramTestRequest) -> dict[str, Any]:
-    ok, err_msg, suggested = send_telegram_detailed(
-        req.telegram_token,
-        req.telegram_chat_id,
-        "✅ IQ Signal Monitor (server.py) — Teste de envio concluído!\nLeitura 1s · Disparo 10s pré-fechamento · Placar WIN/LOSS ativo.",
     )
-    if not ok:
-        raise HTTPException(
-            status_code=400,
-            detail=err_msg or "Falha ao enviar mensagem ao Telegram. Verifique Bot Token e Chat ID numérico.",
-        )
-    with state.lock:
-        state.telegram_token = req.telegram_token.strip()
-        state.telegram_chat_id = req.telegram_chat_id.strip()
-    return {
-        "ok": True,
-        "sent": True,
-        "resolved_chat_id": req.telegram_chat_id.strip(),
-        "suggested_chat_id": suggested,
-        "message": f"Mensagem de teste enviada para o Chat ID {req.telegram_chat_id.strip()}.",
-    }
 
 
-@app.post("/api/telegram/send")
-def send_telegram_endpoint(req: TelegramSendRequest) -> dict[str, Any]:
-    ok, err_msg, _ = send_telegram_detailed(
-        req.telegram_token,
-        req.telegram_chat_id,
-        req.text.strip()[:2000],
-    )
-    if not ok:
-        raise HTTPException(
-            status_code=400,
-            detail=err_msg or "Falha ao enviar mensagem pelo Telegram.",
-        )
-    return {
-        "ok": True,
-        "sent": True,
-        "resolved_chat_id": req.telegram_chat_id.strip(),
-        "message": f"Mensagem enviada para {req.telegram_chat_id.strip()}.",
-    }
+@app.route("/api/monitor/focus", methods=["POST"])
+def api_monitor_focus() -> tuple[Response, int] | Response:
+    body = _json_body()
+    target_asset = str(body.get("asset") or body.get("focused_asset") or "").strip().upper()
+    if not target_asset:
+        return jsonify({"ok": False, "message": "Informe o ativo para focar."}), 400
+
+    with state_lock:
+        state["focused_asset"] = target_asset
+
+    return jsonify({"ok": True, "asset": target_asset})
 
 
-@app.post("/api/telegram/detect-chat")
-def detect_telegram_chat(req: TelegramDetectRequest) -> dict[str, Any]:
-    token = req.telegram_token.strip()
-    if not token:
-        raise HTTPException(status_code=400, detail="Informe o Bot Token.")
-    try:
-        me = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=8).json()
-        if not me.get("ok"):
-            raise HTTPException(status_code=400, detail="Bot Token inválido.")
-        bot_user = me["result"].get("username", "seu_bot")
-        updates = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", timeout=8).json()
-        if not updates.get("ok"):
-            desc = str(updates.get("description") or "Erro ao consultar getUpdates.")
-            raise HTTPException(status_code=400, detail=desc)
-        chats = extract_chats_from_updates(updates.get("result", []))
-        if not chats:
-            raise HTTPException(
-                status_code=404,
-                detail=f'Bot @{bot_user} autenticado, mas sem mensagens recentes. Abra @{bot_user} no Telegram, envie /start (ou "oi") e clique em "Detectar Chat ID" novamente.',
-            )
-        return {
-            "ok": True,
-            "bot_username": bot_user,
-            "bot_name": me["result"].get("first_name", "Bot"),
-            "chats": chats,
-            "message": f"Chat ID detectado para @{bot_user}: {chats[0]['chat_id']} ({chats[0]['title']}).",
+@app.route("/api/monitor/stop", methods=["POST"])
+def api_monitor_stop() -> Response:
+    with state_lock:
+        state["monitoring"] = False
+    _stop_current_monitor_thread()
+    return jsonify({"ok": True, "message": "Monitoramento pausado."})
+
+
+@app.route("/api/status", methods=["GET"])
+def api_status() -> Response:
+    """
+    Leitura 100% em memória protegida por `state_lock` (nunca bloqueia na IQ Option).
+    Retorna até 310 velas por ativo em `candles_by_asset` para o motor QuadCode Lua.
+    """
+    query_asset = (request.args.get("asset") or "").strip().upper()
+
+    with state_lock:
+        active_assets = list(state["assets"])
+        focused = query_asset or str(state["focused_asset"] or "")
+        if not focused and active_assets:
+            focused = active_assets[0]
+
+        candles_by_asset: dict[str, list[dict[str, Any]]] = {}
+        last_candle_by_asset: dict[str, dict[str, Any]] = {}
+
+        for sym, buf in state["candles_buffer"].items():
+            sliced = list(buf[-STATUS_CANDLES:])
+            candles_by_asset[sym] = sliced
+            if sliced:
+                last_candle_by_asset[sym] = sliced[-1]
+
+        for sym, last_c in state["last_candle_by_asset"].items():
+            if sym not in last_candle_by_asset and isinstance(last_c, dict):
+                last_candle_by_asset[sym] = last_c
+
+        focused_candles = candles_by_asset.get(focused, [])
+        focused_last = last_candle_by_asset.get(focused)
+
+        payload = {
+            "connected": bool(state["connected"]),
+            "monitoring": bool(state["monitoring"]),
+            "mode": str(state["mode"]),
+            "balance": round(float(state["balance"]), 2),
+            "session_pnl": round(float(state["session_pnl"]), 2),
+            "wins": int(state["wins"]),
+            "losses": int(state["losses"]),
+            "asset": focused,
+            "assets": active_assets,
+            "timeframe": int(state["timeframe"]),
+            "auto_trade": bool(state["auto_trade"]),
+            "last_candle": focused_last,
+            "candles": focused_candles,
+            "candles_by_asset": candles_by_asset,
+            "last_candle_by_asset": last_candle_by_asset,
+            "asset_errors": dict(state["asset_errors"]),
+            "last_error": str(state["last_error"] or ""),
         }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return jsonify(payload)
 
 
-@app.get("/api/candles")
-def get_asset_candles(
-    asset: Optional[str] = None,
-    timeframe: int = 60,
-    limit: int = 310,
-) -> dict[str, Any]:
-    safe_limit = max(1, min(350, int(limit or 310)))
-    safe_tf = int(timeframe) if int(timeframe or 60) in ALLOWED_TIMEFRAMES else 60
-    req_asset = (asset or "").strip().upper()
+@app.route("/api/candles", methods=["GET"])
+def api_candles() -> Response:
+    req_asset = (request.args.get("asset") or "").strip().upper()
+    limit = min(INITIAL_CANDLES, max(1, _safe_int(request.args.get("limit"), STATUS_CANDLES)))
 
-    with state.lock:
+    with state_lock:
         if req_asset:
-            for slot in state.slots:
-                if slot["asset"].strip().upper() == req_asset and int(slot["timeframe"]) == safe_tf:
-                    cached = slot.get("candles") or []
-                    if cached:
-                        return {
-                            "asset": req_asset,
-                            "timeframe": safe_tf,
-                            "candles": cached[-safe_limit:],
-                        }
-        elif state.slots:
-            first = state.slots[0]
-            return {
-                "asset": first["asset"],
-                "timeframe": int(first["timeframe"]),
-                "candles": (first.get("candles") or [])[-safe_limit:],
+            candles = list((state["candles_buffer"].get(req_asset) or [])[-limit:])
+            return jsonify({"asset": req_asset, "candles": candles})
+
+        focused = str(state["focused_asset"] or "")
+        if not focused and state["assets"]:
+            focused = state["assets"][0]
+        candles_by_asset = {
+            sym: list(buf[-limit:]) for sym, buf in state["candles_buffer"].items()
+        }
+        focused_candles = candles_by_asset.get(focused, [])
+
+    return jsonify(
+        {
+            "asset": focused,
+            "candles": focused_candles,
+            "candles_by_asset": candles_by_asset,
+        }
+    )
+
+
+@app.route("/api/signals", methods=["GET"])
+def api_signals() -> Response:
+    with state_lock:
+        signals_snapshot = list(state["signals"][:MAX_SIGNALS])
+    return jsonify({"signals": signals_snapshot})
+
+
+@app.route("/api/telegram/detect-chat", methods=["GET", "POST"])
+def api_telegram_detect_chat() -> tuple[Response, int] | Response:
+    body = _json_body() if request.method == "POST" else {}
+    token = (
+        str(
+            body.get("bot_token")
+            or body.get("telegram_token")
+            or request.args.get("bot_token")
+            or request.args.get("telegram_token")
+            or ""
+        ).strip()
+    )
+    if not token:
+        with state_lock:
+            token = str(state["telegram_token"] or "").strip()
+
+    if not token:
+        return jsonify({"ok": False, "message": "Informe o Bot Token do Telegram."}), 400
+
+    try:
+        resp = requests.get(
+            f"https://api.telegram.org/bot{token}/getUpdates",
+            timeout=10,
+        )
+        data = resp.json() if resp.content else {}
+        if not resp.ok or not isinstance(data, dict) or not data.get("ok"):
+            desc = (
+                str(data.get("description"))
+                if isinstance(data, dict) and data.get("description")
+                else "Bot Token inválido ou falha ao consultar getUpdates."
+            )
+            return jsonify({"ok": False, "message": desc}), 400
+
+        chats = extract_chats_from_updates(list(data.get("result") or []))
+        if not chats:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "chat_id": "",
+                        "chats": [],
+                        "message": "Nenhum chat encontrado. Envie /start para o bot no Telegram e tente novamente.",
+                    }
+                ),
+                404,
+            )
+
+        first_chat_id = chats[0]["chat_id"]
+        with state_lock:
+            state["telegram_token"] = token
+            if not state["telegram_chat_id"]:
+                state["telegram_chat_id"] = first_chat_id
+
+        return jsonify(
+            {
+                "ok": True,
+                "chat_id": first_chat_id,
+                "chats": chats,
             }
-
-        api = state.api if state.connected else None
-
-    if api and req_asset:
-        try:
-            raw_candles = api.get_candles(req_asset, safe_tf, safe_limit, time.time())
-            candles = [normalize_candle(c) for c in (raw_candles or [])]
-            return {
-                "asset": req_asset,
-                "timeframe": safe_tf,
-                "candles": candles[-safe_limit:],
-            }
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Erro ao obter velas de {req_asset}: {exc}") from exc
-
-    return {
-        "asset": req_asset or (state.slots[0]["asset"] if state.slots else ""),
-        "timeframe": safe_tf,
-        "candles": [],
-    }
+        )
+    except Exception as exc:
+        return jsonify({"ok": False, "message": f"Erro ao consultar Telegram: {exc}"}), 502
 
 
-@app.get("/api/signals")
-def get_signals() -> list[dict[str, Any]]:
-    with state.lock:
-        return list(state.signals)
+@app.route("/api/telegram/test", methods=["POST"])
+def api_telegram_test() -> tuple[Response, int] | Response:
+    body = _json_body()
+    token = str(body.get("bot_token") or body.get("telegram_token") or "").strip()
+    chat_id = str(body.get("chat_id") or body.get("telegram_chat_id") or "").strip()
+
+    with state_lock:
+        if not token:
+            token = str(state["telegram_token"] or "").strip()
+        if not chat_id:
+            chat_id = str(state["telegram_chat_id"] or "").strip()
+
+    if not token or not chat_id:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": "Informe o Bot Token e o Chat ID do Telegram.",
+                }
+            ),
+            400,
+        )
+
+    test_html = (
+        "✅ <b>IQ Signal Monitor</b> — Conexão com Telegram ativa!\n"
+        "Alertas multi-ativo em tempo real prontos."
+    )
+    ok, err_desc = send_telegram_html(token, chat_id, test_html)
+    if not ok:
+        return jsonify({"ok": False, "message": err_desc}), 400
+
+    with state_lock:
+        state["telegram_token"] = token
+        state["telegram_chat_id"] = chat_id
+
+    return jsonify({"ok": True, "message": "Mensagem de teste enviada ao Telegram!"})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8000, threaded=True)

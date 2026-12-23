@@ -20,6 +20,7 @@ import {
   CHART_VISIBLE_BARS,
   evaluateSlotFromCandles,
   EXTERNAL_MAX_CANDLES_IN_MEMORY,
+  extractMultiAssetStatusFrames,
   findMatchingSlotsForMonitor,
   formatInitialDiagnosticLog,
   mergeExternalCandles,
@@ -120,7 +121,7 @@ function buildSlotsFromAssets(
     id: `slot-top-${now}-${idx + 1}`,
     asset: item.symbol.trim().toUpperCase(),
     timeframe: prevTemplate?.timeframe ?? 60,
-    strategy: prevTemplate?.strategy ?? 'sma100_macd_rsi',
+    strategy: prevTemplate?.strategy ?? 'quadcode_script',
     consecutiveCandles: prevTemplate?.consecutiveCandles ?? 3,
     scriptId: prevTemplate?.scriptId ?? defaultScriptId,
     enabled: true,
@@ -351,6 +352,10 @@ export default function App() {
   scriptsRef.current = scripts;
   const backendUrlRef = useRef<string>(formValues.backendUrl);
   backendUrlRef.current = formValues.backendUrl;
+  const modeRef = useRef<AppMode>(mode);
+  modeRef.current = mode;
+  const connectedRef = useRef<boolean>(connected);
+  connectedRef.current = connected;
   const monitoringRef = useRef<boolean>(monitoring);
   monitoringRef.current = monitoring;
   const accountModeRef = useRef<AccountMode>(accountMode);
@@ -367,9 +372,21 @@ export default function App() {
   const externalServerSingleAssetOnlyRef = useRef<boolean>(false);
   const initialDiagnosticStateRef = useRef<'none' | 'empty' | 'loaded'>('none');
   const lastBackendErrorRef = useRef<string | null>(null);
+  const lastFocusedServerAssetRef = useRef<string>('');
+  const loggedAssetErrorsRef = useRef<Map<string, string>>(new Map());
+  const opcodeRefreshTimerRef = useRef<number | null>(null);
   const serverSignalsRef = useRef<SignalItem[]>([]);
   const clientSignalsRef = useRef<SignalItem[]>([]);
   const emittedClientSignalKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      if (opcodeRefreshTimerRef.current !== null) {
+        window.clearTimeout(opcodeRefreshTimerRef.current);
+        opcodeRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const selectedLiveStatus = useMemo(() => {
     if (!selectedSlot) return undefined;
@@ -496,7 +513,7 @@ export default function App() {
           id: `slot-${Date.now()}-${prev.length + 1}`,
           asset: cleanSymbol,
           timeframe: 60,
-          strategy: 'sma100_macd_rsi',
+          strategy: 'quadcode_script',
           consecutiveCandles: 3,
           scriptId: scripts[0]?.id ?? DEFAULT_SCRIPTS[0].id,
           enabled: true,
@@ -512,6 +529,20 @@ export default function App() {
     },
     [scripts, appendLog],
   );
+
+  const handleSelectSlot = useCallback((slotId: string) => {
+    setSelectedSlotId(slotId);
+    if (modeRef.current !== 'backend' || !connectedRef.current) return;
+    const targetSlot = slotsRef.current.find((s) => s.id === slotId);
+    const cleanAsset = targetSlot?.asset.trim().toUpperCase() ?? '';
+    if (!cleanAsset || cleanAsset === lastFocusedServerAssetRef.current) return;
+    lastFocusedServerAssetRef.current = cleanAsset;
+    void backendApi
+      .focusMonitor(backendUrlRef.current, cleanAsset, sessionTokenRef.current)
+      .catch(() => {
+        // Non-fatal: UI already switched immediately using in-memory candles_by_asset buffer
+      });
+  }, []);
 
   const handleRemoveSlot = useCallback(
     (slotId: string) => {
@@ -623,7 +654,7 @@ export default function App() {
   const handleRefreshAssets = useCallback(async () => {
     setLoadingAssets(true);
     try {
-      if (mode === 'backend' && connected && sessionTokenRef.current) {
+      if (mode === 'backend' && connected) {
         const res = await backendApi.getAssets(formValues.backendUrl, sessionTokenRef.current, true);
         if (res.ok && Array.isArray(res.assets) && res.assets.length > 0) {
           setAvailableAssets(res.assets);
@@ -632,7 +663,7 @@ export default function App() {
           appendLog(
             'info',
             'API',
-            `Catálogo completo da IQ Option atualizado: ${res.assets.length} ativos (${openCount} abertos agora).`,
+            `Catálogo da IQ Option atualizado: ${res.assets.length} ativos (${openCount} disponíveis).`,
           );
           return res.assets;
         }
@@ -789,7 +820,12 @@ export default function App() {
     (nextMode: AppMode) => {
       if (nextMode === mode) return;
 
-      if (mode === 'backend' && sessionTokenRef.current) {
+      if (opcodeRefreshTimerRef.current !== null) {
+        window.clearTimeout(opcodeRefreshTimerRef.current);
+        opcodeRefreshTimerRef.current = null;
+      }
+
+      if (mode === 'backend' && (connected || sessionTokenRef.current)) {
         void backendApi.disconnect(formValues.backendUrl, sessionTokenRef.current).catch(() => {});
         sessionTokenRef.current = null;
       }
@@ -815,6 +851,8 @@ export default function App() {
       externalCandlesByKeyRef.current.clear();
       externalEvalCacheRef.current.clear();
       externalBackfilledKeyRef.current.clear();
+      lastFocusedServerAssetRef.current = '';
+      loggedAssetErrorsRef.current.clear();
       serverSignalsRef.current = [];
       clientSignalsRef.current = [];
       emittedClientSignalKeysRef.current.clear();
@@ -840,7 +878,7 @@ export default function App() {
         );
       }
     },
-    [mode, formValues.backendUrl, appendLog],
+    [mode, connected, formValues.backendUrl, appendLog],
   );
 
   const mergeServerAndClientSignals = useCallback(
@@ -929,8 +967,9 @@ export default function App() {
         `Alerta ${trigger.direction} disparado em ${cleanAsset} (${formatTimeframeShort(tf)}) @ ${formatPrice(lastCandle.close, cleanAsset)} · ${sourceLabel}.`,
       );
 
+      // In simulation mode, dispatch via integrated server; in backend mode, Flask server.py dispatches Telegram alerts directly
       const { token: tgToken, chatId: tgChatId } = telegramCredsRef.current;
-      if (tgToken && tgChatId) {
+      if (modeRef.current === 'simulation' && tgToken && tgChatId) {
         const emoji = trigger.direction === 'CALL' ? '🟢' : '🔴';
         const text = [
           `${emoji} SINAL ${trigger.direction} — ${cleanAsset}`,
@@ -1009,7 +1048,7 @@ export default function App() {
         );
 
         const { token: tgToken, chatId: tgChatId } = telegramCredsRef.current;
-        if (tgToken && tgChatId) {
+        if (modeRef.current === 'simulation' && tgToken && tgChatId) {
           const icon = result === 'WIN' ? '✅ WIN' : result === 'LOSS' ? '❌ LOSS' : '⚪ EMPATE';
           const resText = [
             `${icon} — ${cleanAsset} (${sig.direction})`,
@@ -1080,15 +1119,81 @@ export default function App() {
     [],
   );
 
+  const reconcileSlotsWithServerAssets = useCallback(
+    (serverAssets: string[] | undefined, focusedAsset: string, timeframe: number) => {
+      if (!Array.isArray(serverAssets) || serverAssets.length === 0) return slotsRef.current;
+      const cleanServerAssets = Array.from(
+        new Set(
+          serverAssets
+            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+            .map((s) => s.trim().toUpperCase()),
+        ),
+      ).slice(0, MAX_MONITOR_SLOTS);
+      if (cleanServerAssets.length === 0) return slotsRef.current;
+
+      const currentSlots = slotsRef.current;
+      const currentSymbols = new Set(currentSlots.map((s) => s.asset.trim().toUpperCase()));
+      const allPresent = cleanServerAssets.every((sym) => currentSymbols.has(sym));
+      if (allPresent) return currentSlots;
+
+      const bySymbol = new Map<string, MonitorSlotConfig>();
+      for (const s of currentSlots) {
+        const key = s.asset.trim().toUpperCase();
+        if (key && !bySymbol.has(key)) {
+          bySymbol.set(key, s);
+        }
+      }
+
+      const safeTf = timeframe === 300 || timeframe === 900 ? timeframe : 60;
+      const defaultScriptId = scriptsRef.current[0]?.id ?? DEFAULT_SCRIPTS[0].id;
+      const template = currentSlots[0];
+      const now = Date.now();
+
+      const nextSlots: MonitorSlotConfig[] = cleanServerAssets.map((sym, idx) => {
+        const existing = bySymbol.get(sym);
+        if (existing) {
+          return existing.enabled ? existing : { ...existing, enabled: true };
+        }
+        return {
+          id: `slot-srv-${now}-${idx + 1}`,
+          asset: sym,
+          timeframe: safeTf,
+          strategy: template?.strategy ?? 'quadcode_script',
+          consecutiveCandles: template?.consecutiveCandles ?? 3,
+          scriptId: template?.scriptId ?? defaultScriptId,
+          enabled: true,
+        };
+      });
+
+      slotsRef.current = nextSlots;
+      setSlots(nextSlots);
+
+      const cleanFocus = focusedAsset.trim().toUpperCase();
+      const focusedSlot =
+        nextSlots.find((s) => s.asset.trim().toUpperCase() === cleanFocus) ?? nextSlots[0];
+      if (focusedSlot && !nextSlots.some((s) => s.id === selectedSlotRef.current?.id)) {
+        selectedSlotRef.current = focusedSlot;
+        setSelectedSlotId(focusedSlot.id);
+      }
+
+      return nextSlots;
+    },
+    [],
+  );
+
   const hydrateMonitorsFromStatus = useCallback(
     (
       monitors?: MonitorSlotStatus[],
       fallback?: {
         asset: string;
+        assets?: string[];
         timeframe: number;
         monitoring?: boolean;
         candles?: StatusResponse['candles'];
         last_candle?: StatusResponse['last_candle'];
+        candles_by_asset?: StatusResponse['candles_by_asset'];
+        last_candle_by_asset?: StatusResponse['last_candle_by_asset'];
+        asset_errors?: StatusResponse['asset_errors'];
         seconds_to_close?: number;
         last_error?: string | null;
       },
@@ -1100,6 +1205,7 @@ export default function App() {
       inMemoryCount: number;
       receivedCount: number;
       hasServerMonitors: boolean;
+      underfilledAssets: Array<{ asset: string; timeframe: number; bufferKey: string; count: number }>;
     } => {
       if (Array.isArray(monitors) && monitors.length > 0) {
         const nextMap: Record<string, MonitorSlotStatus> = {};
@@ -1268,6 +1374,7 @@ export default function App() {
           inMemoryCount: primaryInMem,
           receivedCount: primaryReceived,
           hasServerMonitors: true,
+          underfilledAssets: [],
         };
       }
 
@@ -1279,6 +1386,230 @@ export default function App() {
           inMemoryCount: 0,
           receivedCount: 0,
           hasServerMonitors: false,
+          underfilledAssets: [],
+        };
+      }
+
+      // Production Flask server.py Multi-Asset Hydration (`candles_by_asset`, `last_candle_by_asset`, `asset_errors`, `assets`)
+      const multi = extractMultiAssetStatusFrames(fallback);
+      if (multi.hasMultiAssetPayload && multi.frames.length > 0) {
+        if (multi.focusedAsset) {
+          lastFocusedServerAssetRef.current = multi.focusedAsset;
+        }
+        const activeSlots = fallback.monitoring
+          ? reconcileSlotsWithServerAssets(fallback.assets, multi.focusedAsset, multi.timeframe)
+          : slotsRef.current;
+
+        const updates: Record<string, MonitorSlotStatus> = {};
+        const underfilledAssets: Array<{
+          asset: string;
+          timeframe: number;
+          bufferKey: string;
+          count: number;
+        }> = [];
+        let diagAsset = '';
+        let diagReceived = 0;
+        let diagInMem = 0;
+        let diagEval: SlotIndicatorEvaluation | null = null;
+        let diagSlot: MonitorSlotConfig | undefined;
+        let diagError: string | null = null;
+
+        for (const frame of multi.frames) {
+          const matchingSlots = activeSlots.filter(
+            (s) => s.asset.trim().toUpperCase() === frame.asset,
+          );
+          const timeframe = frame.timeframe || matchingSlots[0]?.timeframe || 60;
+          const bufferKey = `${frame.asset}:${timeframe}`;
+          const prevBuf = externalCandlesByKeyRef.current.get(bufferKey) ?? [];
+
+          let fullCandles = mergeExternalCandles(
+            prevBuf,
+            frame.rawCandles,
+            frame.rawLastCandle,
+            timeframe,
+            EXTERNAL_MAX_CANDLES_IN_MEMORY,
+          );
+          if (
+            extraCandles &&
+            extraCandles.length > 0 &&
+            frame.asset === (multi.focusedAsset || multi.frames[0].asset)
+          ) {
+            fullCandles = mergeExternalCandles(
+              fullCandles,
+              extraCandles,
+              frame.rawLastCandle,
+              timeframe,
+              EXTERNAL_MAX_CANDLES_IN_MEMORY,
+            );
+          }
+
+          if (fullCandles.length > 0) {
+            externalCandlesByKeyRef.current.set(bufferKey, fullCandles);
+          }
+
+          if (frame.assetError) {
+            const prevLogged = loggedAssetErrorsRef.current.get(frame.asset);
+            if (prevLogged !== frame.assetError) {
+              loggedAssetErrorsRef.current.set(frame.asset, frame.assetError);
+              appendLog(
+                'warning',
+                'MONITOR',
+                `Isolamento de falha [${frame.asset}]: ${frame.assetError}`,
+              );
+            }
+          } else if (loggedAssetErrorsRef.current.has(frame.asset)) {
+            loggedAssetErrorsRef.current.delete(frame.asset);
+          }
+
+          if (
+            !frame.assetError &&
+            fullCandles.length > 0 &&
+            fullCandles.length < 210 &&
+            !externalBackfilledKeyRef.current.has(bufferKey)
+          ) {
+            underfilledAssets.push({
+              asset: frame.asset,
+              timeframe,
+              bufferKey,
+              count: fullCandles.length,
+            });
+          }
+
+          const lastCandle =
+            normalizeExternalCandle(frame.rawLastCandle, timeframe) ??
+            fullCandles[fullCandles.length - 1] ??
+            undefined;
+          const computedSecToClose =
+            frame.asset === multi.focusedAsset && typeof fallback.seconds_to_close === 'number'
+              ? fallback.seconds_to_close
+              : lastCandle
+                ? getSecondsToCandleClose(lastCandle.to, timeframe)
+                : undefined;
+          const inPreClose =
+            typeof computedSecToClose === 'number' &&
+            computedSecToClose > 0 &&
+            computedSecToClose <= 10;
+
+          for (const slot of matchingSlots) {
+            const evalResult =
+              fullCandles.length > 0
+                ? evaluateWithCache(`${bufferKey}:${slot.id}`, slot, fullCandles, inPreClose)
+                : {
+                    plots: [],
+                    shapes: [],
+                    lastPattern: null,
+                    lastSignal: null,
+                    liveTrigger: null,
+                    error: null,
+                    overlayLineCount: 0,
+                    visibleShapeCount: 0,
+                    totalShapeCount: 0,
+                    callCount: 0,
+                    putCount: 0,
+                    resultCount: 0,
+                  };
+
+            const effectiveError = frame.assetError ?? evalResult.error ?? null;
+
+            updates[slot.id] = {
+              id: slot.id,
+              asset: frame.asset,
+              timeframe,
+              strategy: slot.strategy,
+              script_name: evalResult.scriptName,
+              monitoring: Boolean(fallback.monitoring ?? monitoringRef.current),
+              market_open: frame.marketOpen,
+              market_status: frame.marketStatus,
+              candle_count: fullCandles.length,
+              last_candle: lastCandle,
+              candles: fullCandles,
+              plots: evalResult.plots,
+              shapes: evalResult.shapes,
+              last_signal: evalResult.lastSignal,
+              last_pattern: evalResult.lastPattern,
+              seconds_to_close: computedSecToClose,
+              error: effectiveError,
+            };
+
+            if (fallback.monitoring && frame.marketOpen && fullCandles.length > 0) {
+              dispatchClientLiveTrigger(slot, evalResult, fullCandles, computedSecToClose);
+              resolvePendingClientSignals(frame.asset, timeframe, fullCandles);
+            }
+
+            if (
+              !diagAsset ||
+              (frame.asset === multi.focusedAsset && diagAsset !== multi.focusedAsset)
+            ) {
+              diagAsset = frame.asset;
+              diagReceived = frame.rawCandles.length;
+              diagInMem = fullCandles.length;
+              diagEval = evalResult;
+              diagSlot = slot;
+              diagError = effectiveError;
+            }
+          }
+        }
+
+        if (Object.keys(updates).length > 0) {
+          setSlotStatuses((prev) => {
+            const mergedMap: Record<string, MonitorSlotStatus> = {};
+            for (const slot of activeSlots) {
+              const cleanSlotAsset = slot.asset.trim().toUpperCase();
+              if (updates[slot.id]) {
+                mergedMap[slot.id] = updates[slot.id];
+              } else if (
+                prev[slot.id] &&
+                prev[slot.id].asset.trim().toUpperCase() === cleanSlotAsset
+              ) {
+                mergedMap[slot.id] = prev[slot.id];
+              }
+            }
+            return mergedMap;
+          });
+        }
+
+        const shouldLogDiagnostic =
+          Boolean(diagAsset) &&
+          ((diagInMem > 0 && initialDiagnosticStateRef.current !== 'loaded') ||
+            (diagInMem === 0 && initialDiagnosticStateRef.current === 'none'));
+
+        if (shouldLogDiagnostic && diagAsset && diagEval) {
+          initialDiagnosticStateRef.current = diagInMem > 0 ? 'loaded' : 'empty';
+          const strategyLabel =
+            (diagSlot?.strategy ?? 'quadcode_script') === 'quadcode_script'
+              ? `Motor Lua (${diagEval.scriptName || 'QuadCode'})`
+              : diagSlot?.strategy === 'sma100_macd_rsi'
+                ? 'SMA 100 + MACD + RSI'
+                : diagSlot?.strategy === 'consecutive_candles'
+                  ? `Velas ${diagSlot.consecutiveCandles}x`
+                  : 'Estratégia';
+          appendLog(
+            diagError ? 'warning' : 'info',
+            'SCRIPT',
+            formatInitialDiagnosticLog({
+              asset: diagAsset,
+              receivedFromStatus: diagReceived,
+              inMemoryCount: diagInMem,
+              strategyLabel,
+              overlayLineCount: diagEval.overlayLineCount,
+              totalAlerts: diagEval.totalShapeCount,
+              callCount: diagEval.callCount,
+              putCount: diagEval.putCount,
+              resultCount: diagEval.resultCount,
+              error: diagError,
+            }),
+          );
+        }
+
+        const primarySym = multi.focusedAsset || multi.frames[0].asset;
+        return {
+          bufferKey: primarySym ? `${primarySym}:${multi.timeframe}` : null,
+          primaryAsset: primarySym,
+          primaryTimeframe: multi.timeframe,
+          inMemoryCount: diagInMem,
+          receivedCount: diagReceived,
+          hasServerMonitors: true,
+          underfilledAssets,
         };
       }
 
@@ -1291,6 +1622,7 @@ export default function App() {
           inMemoryCount: 0,
           receivedCount: 0,
           hasServerMonitors: false,
+          underfilledAssets: [],
         };
       }
 
@@ -1426,6 +1758,12 @@ export default function App() {
         inMemoryCount: fullCandles.length,
         receivedCount: receivedFromStatus,
         hasServerMonitors: false,
+        underfilledAssets:
+          fullCandles.length > 0 &&
+          fullCandles.length < 210 &&
+          !externalBackfilledKeyRef.current.has(bufferKey)
+            ? [{ asset: cleanAsset, timeframe, bufferKey, count: fullCandles.length }]
+            : [],
       };
     },
     [
@@ -1434,6 +1772,7 @@ export default function App() {
       evaluateWithCache,
       dispatchClientLiveTrigger,
       resolvePendingClientSignals,
+      reconcileSlotsWithServerAssets,
     ],
   );
 
@@ -1482,7 +1821,9 @@ export default function App() {
       last_pattern: evalResult.lastPattern,
       last_signal: evalResult.lastSignal,
       seconds_to_close: hasMatchingStatus ? existingStatus.seconds_to_close : secToClose,
-      error: evalResult.error ?? null,
+      error:
+        evalResult.error ??
+        (hasMatchingStatus && existingStatus.market_open === false ? existingStatus.error : null),
     };
 
     setSlotStatuses((prev) => ({
@@ -1602,9 +1943,15 @@ export default function App() {
           );
           appendLog('warning', 'API', res.message || 'Backend solicitou código 2FA.');
         } else if (res.connected) {
+          if (opcodeRefreshTimerRef.current !== null) {
+            window.clearTimeout(opcodeRefreshTimerRef.current);
+            opcodeRefreshTimerRef.current = null;
+          }
           externalCandlesByKeyRef.current.clear();
           externalEvalCacheRef.current.clear();
           externalBackfilledKeyRef.current.clear();
+          lastFocusedServerAssetRef.current = '';
+          loggedAssetErrorsRef.current.clear();
           externalServerSingleAssetOnlyRef.current = false;
           setExternalSingleAssetOnly(false);
           serverSignalsRef.current = [];
@@ -1622,6 +1969,49 @@ export default function App() {
           }
           setInfoMessage(res.message || 'Conectado ao backend em Conta PRACTICE.');
           appendLog('success', 'API', res.message || 'Conexão estabelecida com sucesso.');
+
+          // Non-blocking health check + delayed opcode refresh (~18s after login when update_ACTIVES_OPCODE finishes)
+          void backendApi
+            .getHealth(formValues.backendUrl)
+            .then((health) => {
+              if (health?.service) {
+                appendLog(
+                  'info',
+                  'API',
+                  `Backend ativo: ${health.service}${
+                    typeof health.max_assets === 'number'
+                      ? ` (até ${health.max_assets} ativos simultâneos)`
+                      : ''
+                  }.`,
+                );
+              }
+            })
+            .catch(() => {});
+
+          const targetUrlForOpcodes = formValues.backendUrl;
+          opcodeRefreshTimerRef.current = window.setTimeout(() => {
+            opcodeRefreshTimerRef.current = null;
+            if (modeRef.current !== 'backend' || !connectedRef.current) return;
+            void backendApi
+              .getAssets(targetUrlForOpcodes, sessionTokenRef.current)
+              .then((delayedRes) => {
+                if (
+                  modeRef.current === 'backend' &&
+                  connectedRef.current &&
+                  delayedRes.ok &&
+                  Array.isArray(delayedRes.assets) &&
+                  delayedRes.assets.length > 0
+                ) {
+                  setAvailableAssets((prev) =>
+                    delayedRes.assets.length >= prev.length || catalogSource !== 'live_iq'
+                      ? delayedRes.assets
+                      : prev,
+                  );
+                  setCatalogSource('live_iq');
+                }
+              })
+              .catch(() => {});
+          }, 18000);
 
           try {
             const [statusSettled, signalsSettled, balSettled, assetsSettled] =
@@ -1667,7 +2057,7 @@ export default function App() {
               appendLog(
                 'info',
                 'API',
-                `Catálogo completo da IQ Option carregado: ${assets.length} ativos (${openCount} abertos agora).`,
+                `Catálogo da IQ Option carregado: ${assets.length} ativos (${openCount} disponíveis).`,
               );
               if (autoTop10Enabled && !statusRes?.monitoring) {
                 applyTop10FromCatalog(assets, 'IQ Option ao vivo');
@@ -1686,10 +2076,14 @@ export default function App() {
 
               hydrateMonitorsFromStatus(statusRes.monitors, {
                 asset: statusRes.asset,
+                assets: statusRes.assets,
                 timeframe: statusRes.timeframe,
                 monitoring: statusRes.monitoring,
                 candles: statusRes.candles,
                 last_candle: statusRes.last_candle,
+                candles_by_asset: statusRes.candles_by_asset,
+                last_candle_by_asset: statusRes.last_candle_by_asset,
+                asset_errors: statusRes.asset_errors,
                 seconds_to_close: statusRes.seconds_to_close,
                 last_error: statusRes.last_error,
               });
@@ -1698,6 +2092,15 @@ export default function App() {
               if (statusRes.monitoring) {
                 setMonitoring(true);
                 setConnectionState('monitoring');
+                if (statusRes.asset) {
+                  const cleanFocus = statusRes.asset.trim().toUpperCase();
+                  const focusedSlot = slotsRef.current.find(
+                    (s) => s.asset.trim().toUpperCase() === cleanFocus,
+                  );
+                  if (focusedSlot) {
+                    setSelectedSlotId(focusedSlot.id);
+                  }
+                }
               }
             }
 
@@ -1739,11 +2142,25 @@ export default function App() {
     } finally {
       setConnecting(false);
     }
-  }, [mode, formValues, autoTop10Enabled, applyTop10FromCatalog, appendLog, hydrateMonitorsFromStatus]);
+  }, [
+    mode,
+    formValues,
+    autoTop10Enabled,
+    catalogSource,
+    applyTop10FromCatalog,
+    appendLog,
+    hydrateMonitorsFromStatus,
+    syncMergedSignalsState,
+  ]);
 
   const handleDisconnect = useCallback(async () => {
     setErrorMessage(null);
     setInfoMessage(null);
+
+    if (opcodeRefreshTimerRef.current !== null) {
+      window.clearTimeout(opcodeRefreshTimerRef.current);
+      opcodeRefreshTimerRef.current = null;
+    }
 
     if (monitoring) {
       try {
@@ -1759,7 +2176,7 @@ export default function App() {
 
     if (mode === 'simulation') {
       simulatorRef.current.disconnect();
-    } else if (sessionTokenRef.current) {
+    } else if (connected || sessionTokenRef.current) {
       try {
         await backendApi.disconnect(formValues.backendUrl, sessionTokenRef.current);
       } catch {
@@ -1780,6 +2197,8 @@ export default function App() {
     externalCandlesByKeyRef.current.clear();
     externalEvalCacheRef.current.clear();
     externalBackfilledKeyRef.current.clear();
+    lastFocusedServerAssetRef.current = '';
+    loggedAssetErrorsRef.current.clear();
     serverSignalsRef.current = [];
     clientSignalsRef.current = [];
     emittedClientSignalKeysRef.current.clear();
@@ -1792,7 +2211,7 @@ export default function App() {
       mode === 'simulation' ? 'SIMULADOR' : 'API',
       'Sessão desconectada. Monitoramento interrompido.',
     );
-  }, [monitoring, mode, formValues.backendUrl, appendLog]);
+  }, [monitoring, connected, mode, formValues.backendUrl, appendLog]);
 
   const handleDetectTelegramChat = useCallback(async () => {
     setTelegramFeedback(null);
@@ -1810,10 +2229,11 @@ export default function App() {
       appendLog('info', 'TELEGRAM', `POST ${targetUrl}/api/telegram/detect-chat ...`);
       const res = await backendApi.detectTelegramChat(targetUrl, token);
       const firstChat = res.chats?.[0];
-      if (firstChat) {
-        setFormValues((prev) => ({ ...prev, telegramChatId: firstChat.chat_id }));
-        const msg =
-          res.message || `Chat ID numérico detectado: ${firstChat.chat_id} (${firstChat.title}).`;
+      const detectedChatId = res.chat_id || firstChat?.chat_id;
+      if (detectedChatId) {
+        setFormValues((prev) => ({ ...prev, telegramChatId: detectedChatId }));
+        const chatLabel = firstChat?.title ? ` (${firstChat.title})` : '';
+        const msg = res.message || `Chat ID numérico detectado: ${detectedChatId}${chatLabel}.`;
         setTelegramFeedback({ type: 'success', message: msg });
         appendLog('success', 'TELEGRAM', msg);
       } else {
@@ -1933,9 +2353,15 @@ export default function App() {
 
     const primary =
       monitorPayloads.find((m) => m.id === selectedSlotRef.current?.id) ?? monitorPayloads[0];
+    const uniqueAssets = Array.from(new Set(monitorPayloads.map((m) => m.asset))).slice(
+      0,
+      MAX_MONITOR_SLOTS,
+    );
     const isAutoTrade = autoTradeConfig.operationMode === 'auto_trade';
     const primaryExpiration = getExpirationMinutesForTimeframe(primary.timeframe);
-    const requestBody = {
+    const tgToken = formValues.telegramToken.trim() || undefined;
+    const tgChatId = formValues.telegramChatId.trim() || undefined;
+    const simRequestBody = {
       asset: primary.asset,
       timeframe: primary.timeframe,
       strategy: primary.strategy,
@@ -1949,13 +2375,36 @@ export default function App() {
       expiration: primaryExpiration,
       stop_win: autoTradeConfig.stopWin,
       stop_loss: autoTradeConfig.stopLoss,
-      telegram_token: formValues.telegramToken.trim() || undefined,
-      telegram_chat_id: formValues.telegramChatId.trim() || undefined,
+      telegram_token: tgToken,
+      telegram_chat_id: tgChatId,
+    };
+
+    const backendStrategy: 'score_pro_v5' | 'consecutive_3' =
+      primary.strategy === 'consecutive_candles' ? 'consecutive_3' : 'score_pro_v5';
+
+    const backendRequestBody = {
+      assets: uniqueAssets,
+      focused_asset: primary.asset,
+      asset: primary.asset,
+      timeframe: primary.timeframe,
+      strategy: backendStrategy,
+      params: primary.params,
+      script_name: primary.script_name,
+      script_code: primary.script_code,
+      monitors: monitorPayloads,
+      auto_trade: isAutoTrade,
+      market_type: autoTradeConfig.marketType,
+      amount: autoTradeConfig.amount,
+      expiration: primaryExpiration,
+      stop_win: autoTradeConfig.stopWin,
+      stop_loss: autoTradeConfig.stopLoss,
+      ...(tgToken ? { telegram_token: tgToken, bot_token: tgToken } : {}),
+      ...(tgChatId ? { telegram_chat_id: tgChatId, chat_id: tgChatId } : {}),
     };
 
     try {
       if (mode === 'simulation') {
-        const res = simulatorRef.current.startMonitor(requestBody);
+        const res = simulatorRef.current.startMonitor(simRequestBody);
         const initial = simulatorRef.current.pollStatus();
         hydrateMonitorsFromStatus(initial.status.monitors);
         setSignals(simulatorRef.current.getSignals());
@@ -1972,18 +2421,21 @@ export default function App() {
       } else {
         externalServerSingleAssetOnlyRef.current = false;
         setExternalSingleAssetOnly(false);
+        loggedAssetErrorsRef.current.clear();
+        initialDiagnosticStateRef.current = 'none';
         appendLog(
           'info',
           'API',
-          `POST ${formValues.backendUrl}/api/monitor/start (${monitorPayloads.length} ativos · ${
-            isAutoTrade ? 'Auto-Trade' : 'Apenas Sinais'
-          })`,
+          `POST ${formValues.backendUrl}/api/monitor/start (${uniqueAssets.length} ativo(s) · foco ${
+            primary.asset
+          } · ${isAutoTrade ? 'Auto-Trade' : 'Apenas Sinais'})`,
         );
         const res = await backendApi.startMonitor(
           formValues.backendUrl,
-          requestBody,
+          backendRequestBody,
           sessionTokenRef.current,
         );
+        lastFocusedServerAssetRef.current = (res.asset || primary.asset).trim().toUpperCase();
         setMonitoringStartedAtMs(Date.now());
         setMonitoringElapsedSec(0);
         setMonitoring(true);
@@ -1991,7 +2443,7 @@ export default function App() {
         appendLog(
           'success',
           'MONITOR',
-          res.message || `Monitoramento 1s iniciado em ${monitorPayloads.length} ativo(s).`,
+          res.message || `Monitoramento iniciado em ${uniqueAssets.length} ativo(s).`,
         );
       }
     } catch (err) {
@@ -2020,41 +2472,71 @@ export default function App() {
       if (mode !== 'backend' || !connected) return;
       const targetSlot = slotsRef.current.find((s) => s.id === slotId);
       if (!targetSlot) return;
-
-      const enabledSlots = slotsRef.current
-        .filter((s) => s.enabled && s.asset.trim().length > 0)
-        .slice(0, MAX_MONITOR_SLOTS);
-      const scriptById = new Map(scriptsRef.current.map((sc) => [sc.id, sc]));
-      const buildPayload = (slot: MonitorSlotConfig): MonitorSlotPayload => {
-        const sc = scriptById.get(slot.scriptId) ?? scriptsRef.current[0];
-        return {
-          id: slot.id,
-          asset: slot.asset.trim().toUpperCase(),
-          timeframe: slot.timeframe,
-          strategy: slot.strategy,
-          params:
-            slot.strategy === 'consecutive_candles'
-              ? { consecutive_candles: slot.consecutiveCandles }
-              : {},
-          script_id: slot.strategy === 'quadcode_script' ? sc?.id : undefined,
-          script_name: slot.strategy === 'quadcode_script' ? sc?.shortName || sc?.name : undefined,
-          script_code: slot.strategy === 'quadcode_script' ? sc?.code : undefined,
-        };
-      };
-
-      const primary = buildPayload(targetSlot);
-      const monitorPayloads = enabledSlots.some((s) => s.id === targetSlot.id)
-        ? enabledSlots.map(buildPayload)
-        : [primary, ...enabledSlots.map(buildPayload)].slice(0, MAX_MONITOR_SLOTS);
+      const cleanTargetAsset = targetSlot.asset.trim().toUpperCase();
+      if (!cleanTargetAsset) return;
 
       setActionPending(true);
       try {
+        try {
+          const focusRes = await backendApi.focusMonitor(
+            backendUrlRef.current,
+            cleanTargetAsset,
+            sessionTokenRef.current,
+          );
+          lastFocusedServerAssetRef.current = (focusRes.asset || cleanTargetAsset)
+            .trim()
+            .toUpperCase();
+          appendLog(
+            'info',
+            'MONITOR',
+            `Foco do servidor alterado para ${lastFocusedServerAssetRef.current} via /api/monitor/focus.`,
+          );
+          return;
+        } catch (focusErr) {
+          if (!(focusErr instanceof ApiRequestError && focusErr.status === 404)) {
+            throw focusErr;
+          }
+        }
+
+        // Legacy fallback only if server lacks POST /api/monitor/focus (HTTP 404)
+        const enabledSlots = slotsRef.current
+          .filter((s) => s.enabled && s.asset.trim().length > 0)
+          .slice(0, MAX_MONITOR_SLOTS);
+        const scriptById = new Map(scriptsRef.current.map((sc) => [sc.id, sc]));
+        const buildPayload = (slot: MonitorSlotConfig): MonitorSlotPayload => {
+          const sc = scriptById.get(slot.scriptId) ?? scriptsRef.current[0];
+          return {
+            id: slot.id,
+            asset: slot.asset.trim().toUpperCase(),
+            timeframe: slot.timeframe,
+            strategy: slot.strategy,
+            params:
+              slot.strategy === 'consecutive_candles'
+                ? { consecutive_candles: slot.consecutiveCandles }
+                : {},
+            script_id: slot.strategy === 'quadcode_script' ? sc?.id : undefined,
+            script_name: slot.strategy === 'quadcode_script' ? sc?.shortName || sc?.name : undefined,
+            script_code: slot.strategy === 'quadcode_script' ? sc?.code : undefined,
+          };
+        };
+
+        const primary = buildPayload(targetSlot);
+        const monitorPayloads = enabledSlots.some((s) => s.id === targetSlot.id)
+          ? enabledSlots.map(buildPayload)
+          : [primary, ...enabledSlots.map(buildPayload)].slice(0, MAX_MONITOR_SLOTS);
+        const uniqueAssets = Array.from(new Set(monitorPayloads.map((m) => m.asset))).slice(
+          0,
+          MAX_MONITOR_SLOTS,
+        );
+
         await backendApi.startMonitor(
           backendUrlRef.current,
           {
+            assets: uniqueAssets,
+            focused_asset: primary.asset,
             asset: primary.asset,
             timeframe: primary.timeframe,
-            strategy: primary.strategy,
+            strategy: primary.strategy === 'consecutive_candles' ? 'consecutive_3' : 'score_pro_v5',
             params: primary.params,
             script_name: primary.script_name,
             script_code: primary.script_code,
@@ -2070,6 +2552,7 @@ export default function App() {
           },
           sessionTokenRef.current,
         );
+        lastFocusedServerAssetRef.current = primary.asset;
         setMonitoring(true);
         setConnectionState('monitoring');
         appendLog(
@@ -2078,7 +2561,7 @@ export default function App() {
           `Servidor externo sincronizado para transmitir velas de ${primary.asset} (${formatTimeframeShort(primary.timeframe)}).`,
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Falha ao sincronizar ativo no servidor.';
+        const msg = err instanceof Error ? err.message : 'Falha ao focar ativo no servidor.';
         appendLog('error', 'API', msg);
       } finally {
         setActionPending(false);
@@ -2294,53 +2777,58 @@ export default function App() {
         setLastPollTime(nowTimeString());
         setErrorMessage(null);
 
-        let hydrated = hydrateMonitorsFromStatus(statusRes.monitors, {
+        const statusFallbackPayload = {
           asset: statusRes.asset,
+          assets: statusRes.assets,
           timeframe: statusRes.timeframe,
           monitoring: statusRes.monitoring,
           candles: statusRes.candles,
           last_candle: statusRes.last_candle,
+          candles_by_asset: statusRes.candles_by_asset,
+          last_candle_by_asset: statusRes.last_candle_by_asset,
+          asset_errors: statusRes.asset_errors,
           seconds_to_close: statusRes.seconds_to_close,
           last_error: statusRes.last_error,
-        });
+        };
 
-        // If external backend returned < 210 candles in /api/status, backfill full 310 bars once via /api/candles?limit=310
-        if (
-          !hydrated.hasServerMonitors &&
-          hydrated.bufferKey &&
-          hydrated.primaryAsset &&
-          hydrated.inMemoryCount > 0 &&
-          hydrated.inMemoryCount < 210 &&
-          !externalBackfilledKeyRef.current.has(hydrated.bufferKey)
-        ) {
-          externalBackfilledKeyRef.current.add(hydrated.bufferKey);
-          try {
-            const historyRes = await backendApi.getCandles(
-              currentUrl,
-              310,
-              token,
-              BACKEND_POLL_TIMEOUT_MS,
-              { asset: hydrated.primaryAsset, timeframe: hydrated.primaryTimeframe },
-            );
-            const isMatchingPrimary =
-              !historyRes.asset || historyRes.asset === hydrated.primaryAsset;
-            if (!cancelled && isMatchingPrimary && historyRes.candles.length > hydrated.inMemoryCount) {
-              hydrated = hydrateMonitorsFromStatus(
-                statusRes.monitors,
-                {
-                  asset: statusRes.asset,
-                  timeframe: statusRes.timeframe,
-                  monitoring: statusRes.monitoring,
-                  candles: statusRes.candles,
-                  last_candle: statusRes.last_candle,
-                  seconds_to_close: statusRes.seconds_to_close,
-                  last_error: statusRes.last_error,
-                },
-                historyRes.candles,
+        let hydrated = hydrateMonitorsFromStatus(statusRes.monitors, statusFallbackPayload);
+
+        // If any active asset returned < 210 candles in /api/status, backfill full 310 bars once via /api/candles?asset=<ATIVO>&limit=310
+        if (hydrated.underfilledAssets.length > 0) {
+          let needsRehydrate = false;
+          for (const underfilled of hydrated.underfilledAssets) {
+            if (cancelled) break;
+            externalBackfilledKeyRef.current.add(underfilled.bufferKey);
+            try {
+              const historyRes = await backendApi.getCandles(
+                currentUrl,
+                310,
+                token,
+                BACKEND_POLL_TIMEOUT_MS,
+                { asset: underfilled.asset, timeframe: underfilled.timeframe },
               );
+              const isMatching =
+                !historyRes.asset || historyRes.asset === underfilled.asset;
+              if (!cancelled && isMatching && historyRes.candles.length > underfilled.count) {
+                const prevBuf = externalCandlesByKeyRef.current.get(underfilled.bufferKey) ?? [];
+                const merged = mergeExternalCandles(
+                  prevBuf,
+                  historyRes.candles,
+                  undefined,
+                  underfilled.timeframe,
+                  EXTERNAL_MAX_CANDLES_IN_MEMORY,
+                );
+                if (merged.length > underfilled.count) {
+                  externalCandlesByKeyRef.current.set(underfilled.bufferKey, merged);
+                  needsRehydrate = true;
+                }
+              }
+            } catch {
+              // Non-fatal: /api/status candles remain in memory
             }
-          } catch {
-            // Non-fatal: /api/status candles remain in memory
+          }
+          if (!cancelled && needsRehydrate) {
+            hydrated = hydrateMonitorsFromStatus(statusRes.monitors, statusFallbackPayload);
           }
         }
 
@@ -2666,7 +3154,7 @@ export default function App() {
               onUpdateAutoTrade={updateAutoTradeConfig}
               onToggleAutoTop10={setAutoTop10Enabled}
               onApplyTop10Now={handleApplyTop10Now}
-              onSelectSlot={setSelectedSlotId}
+              onSelectSlot={handleSelectSlot}
               onAddSlot={handleAddSlot}
               onReplaceSlotAsset={handleReplaceSlotAsset}
               onRemoveSlot={handleRemoveSlot}
@@ -2685,7 +3173,7 @@ export default function App() {
               scripts={scripts}
               selectedSlotId={selectedSlot?.id ?? ''}
               monitoring={monitoring}
-              onSelectSlot={setSelectedSlotId}
+              onSelectSlot={handleSelectSlot}
             />
 
             <KpiCards
@@ -2723,6 +3211,7 @@ export default function App() {
               secondsToClose={focusedSecondsToClose}
               monitoringElapsedSec={monitoringElapsedSec}
               marketOpen={focusedMarketOpen}
+              assetError={selectedLiveStatus?.error}
               monitoring={monitoring}
               canSyncAssetOnServer={
                 mode === 'backend' &&

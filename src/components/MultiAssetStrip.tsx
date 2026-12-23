@@ -72,8 +72,11 @@ export function MultiAssetStrip({
                 : undefined;
             const isSelected = slot.id === selectedSlotId;
             const isClosed = live?.market_open === false || live?.market_status === 'CLOSED';
+            const hasIsolatedError = Boolean(live?.error) && !isClosed;
             const lastCandle = live?.last_candle;
-            const hasLiveFeed = Boolean(monitoring && slot.enabled && lastCandle && !isClosed);
+            const hasLiveFeed = Boolean(
+              monitoring && slot.enabled && lastCandle && !isClosed && !hasIsolatedError,
+            );
             const dir = lastCandle ? getCandleDirection(lastCandle) : null;
             const scriptDef = scriptMap.get(slot.scriptId);
             const strategyLabel =
@@ -90,12 +93,13 @@ export function MultiAssetStrip({
                 key={slot.id}
                 type="button"
                 onClick={() => onSelectSlot(slot.id)}
+                title={live?.error ? `${slot.asset}: ${live.error}` : undefined}
                 data-testid={`asset-card-${index + 1}`}
                 aria-pressed={isSelected}
                 className={`text-left rounded-lg border p-2.5 transition-colors cursor-pointer ${
                   isSelected
                     ? 'bg-[#162033] border-blue-500/80 ring-1 ring-blue-500/30'
-                    : isClosed
+                    : isClosed || hasIsolatedError
                       ? 'bg-[#0B1019] border-rose-500/35 hover:border-rose-500/55'
                       : 'bg-[#0B1019] border-slate-800/90 hover:border-slate-700'
                 } ${!slot.enabled ? 'opacity-55' : ''}`}
@@ -104,17 +108,15 @@ export function MultiAssetStrip({
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${
-                        isClosed
+                        isClosed || hasIsolatedError
                           ? 'bg-rose-500'
-                          : live?.error
-                            ? 'bg-rose-500'
-                            : hasLiveFeed
-                              ? 'bg-emerald-400 animate-pulse'
-                              : monitoring && slot.enabled
-                                ? 'bg-amber-400/80'
-                                : slot.enabled
-                                  ? 'bg-blue-400/70'
-                                  : 'bg-slate-600'
+                          : hasLiveFeed
+                            ? 'bg-emerald-400 animate-pulse'
+                            : monitoring && slot.enabled
+                              ? 'bg-amber-400/80'
+                              : slot.enabled
+                                ? 'bg-blue-400/70'
+                                : 'bg-slate-600'
                       }`}
                       aria-hidden="true"
                     />
@@ -128,6 +130,13 @@ export function MultiAssetStrip({
                       className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0"
                     >
                       FECHADO
+                    </span>
+                  ) : hasIsolatedError ? (
+                    <span
+                      data-testid={`asset-error-badge-${index + 1}`}
+                      className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 shrink-0"
+                    >
+                      ERRO
                     </span>
                   ) : (
                     <span className="font-mono text-[10px] text-slate-400 shrink-0 tabular-nums">
@@ -147,7 +156,13 @@ export function MultiAssetStrip({
                     {lastCandle ? formatPrice(lastCandle.close, slot.asset) : '—'}
                   </span>
                   {isClosed ? (
-                    <span className="text-[11px] font-medium text-rose-400">Sem pregão</span>
+                    <span className="text-[11px] font-medium text-rose-400 truncate">
+                      {live?.error ? live.error : 'Sem pregão'}
+                    </span>
+                  ) : hasIsolatedError ? (
+                    <span className="text-[11px] font-medium text-amber-400 truncate">
+                      {live?.error}
+                    </span>
                   ) : dir === 'BULL' ? (
                     <span className="inline-flex items-center text-[11px] font-medium text-emerald-400">
                       <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />

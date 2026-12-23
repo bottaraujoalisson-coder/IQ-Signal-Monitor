@@ -34,6 +34,7 @@ interface CandleVisualizerProps {
   secondsToClose?: number;
   monitoringElapsedSec?: number;
   marketOpen?: boolean;
+  assetError?: string | null;
   monitoring: boolean;
   canSyncAssetOnServer?: boolean;
   syncingAsset?: boolean;
@@ -103,6 +104,7 @@ export function CandleVisualizer({
   secondsToClose,
   monitoringElapsedSec = 0,
   marketOpen = true,
+  assetError = null,
   monitoring,
   canSyncAssetOnServer = false,
   syncingAsset = false,
@@ -521,9 +523,20 @@ export function CandleVisualizer({
           data-testid="chart-closed-banner"
           className="mb-3 rounded-lg bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-200 leading-relaxed"
         >
-          <strong>Mercado fechado para {asset}:</strong> o gráfico exibe apenas o último histórico
-          congelado e não está atualizando ao vivo. Nenhum sinal ou ordem será disparado até a
-          abertura oficial do mercado.
+          <strong>Mercado fechado ou indisponível para {asset}:</strong>{' '}
+          {assetError
+            ? `${assetError} Os demais ativos monitorados continuam atualizando normalmente.`
+            : 'o gráfico exibe apenas o último histórico congelado e não está atualizando ao vivo. Nenhum sinal ou ordem será disparado até a abertura oficial do mercado.'}
+        </div>
+      )}
+
+      {!isMarketClosed && assetError && (
+        <div
+          role="alert"
+          data-testid="chart-error-banner"
+          className="mb-3 rounded-lg bg-amber-500/15 border border-amber-500/40 px-3 py-2 text-xs text-amber-200 leading-relaxed"
+        >
+          <strong>Alerta em {asset}:</strong> {assetError}
         </div>
       )}
 
@@ -535,18 +548,22 @@ export function CandleVisualizer({
           <p className="text-sm font-medium text-slate-300">
             {!asset
               ? 'Nenhum ativo adicionado'
-              : canSyncAssetOnServer
-                ? `Sem fluxo individual de ${asset} no servidor externo`
-                : monitoring
-                  ? `Aguardando velas de ${asset}...`
-                  : 'Monitoramento pausado'}
+              : assetError
+                ? `Sem velas disponíveis para ${asset}`
+                : canSyncAssetOnServer
+                  ? `Sem fluxo individual de ${asset} no servidor externo`
+                  : monitoring
+                    ? `Aguardando velas de ${asset}...`
+                    : 'Monitoramento pausado'}
           </p>
           <p className="text-xs text-slate-500 mt-1 max-w-md">
             {!asset
               ? 'Adicione um ou mais ativos no painel Monitor à esquerda para visualizar o gráfico de velas.'
-              : canSyncAssetOnServer
-                ? `O servidor externo está transmitindo apenas um ativo por vez. Os dados foram isolados para não clonar outro ativo em ${asset}.`
-                : 'Conecte-se e clique em Iniciar para acompanhar as velas OHLC, indicadores e alertas em tempo real.'}
+              : assetError
+                ? `${assetError} Selecione outro ativo na grade acima ou substitua este ativo no painel Monitor.`
+                : canSyncAssetOnServer
+                  ? `O servidor externo está transmitindo apenas um ativo por vez. Os dados foram isolados para não clonar outro ativo em ${asset}.`
+                  : 'Conecte-se e clique em Iniciar para acompanhar as velas OHLC, indicadores e alertas em tempo real.'}
           </p>
           {canSyncAssetOnServer && onSyncAssetOnServer && asset && (
             <button
